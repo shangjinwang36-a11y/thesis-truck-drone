@@ -1,0 +1,125 @@
+# 确定稿参数。程序启动时读取本文件；未写明的工程补充在 README 中单独列出。
+# 不要把旧套件的作业时长、自由流 30 km/h、5 米候选点、跨车回收写进来。
+
+shift:
+  horizon_min: 360
+  clock_start: "08:00"
+  clock_end: "14:00"
+  new_orders_en_route: false
+
+fleet:
+  drones_per_truck: 2
+  parking_slots_per_truck: 2
+  operation_pads_per_truck: 1
+  spare_batteries_per_truck: 4
+  customers_50:
+    trucks: 5
+    drones: 10
+  customers_100:
+    trucks: 10
+    drones: 20
+
+capacity:
+  truck_kg: 200
+  drone_kg: 4
+
+drone:
+  cruise_kmh: 60
+  # 巡航不受地面拥堵影响
+
+free_flow:
+  arterial_mps: 12.0   # 43.2 km/h
+  branch_mps: 8.0      # 28.8 km/h
+
+planning_speed:
+  period_min: 10
+  # 规划车速 = 该路等级自由流 × 时段系数
+  factors:
+    - {start: "08:00", end: "09:00", factor: 0.70}
+    - {start: "09:00", end: "10:00", factor: 0.85}
+    - {start: "10:00", end: "14:00", factor: 1.00}
+
+operations_s:
+  ground_delivery: 50
+  preflight: 30
+  takeoff: 10
+  drone_delivery: 60
+  recovery: 30
+  battery_swap: 60
+
+dwell:
+  extra_stop_s: 120
+  sensitivity_s: [60, 120, 180]
+
+battery:
+  capacity_kwh: 0.50
+  reserve_kwh: 0.05
+
+energy:
+  # R(m) = 22500 - 1875 m   （米）
+  range_intercept_m: 22500
+  range_slope_m_per_kg: 1875
+  # P(m) = 4/3 + m/6   （kW）
+  power_intercept_kw: 1.3333333333333333
+  power_slope_kw_per_kg: 0.16666666666666666
+
+cost:
+  # C = 0.40 L_T + 1.277 L_ε + 50.75 T/3600 + 0.731 E/0.90
+  # L_T 为卡车实际里程。L_ε 为按拥堵系数加权的卡车里程，不是无人机里程。
+  # 基准组 ε=1。灵敏度 ε=1+β max(0, 1-v/v0)，β 取 0.5 或 1；0 表示基准组。
+  truck_per_km: 0.40
+  fuel_per_km: 1.277
+  congestion_beta: 0
+  labor_per_hour: 50.75
+  electricity_per_kwh: 0.731
+  charge_efficiency: 0.90
+
+events:
+  amplitude: 0.15
+  sensitivity: [0.05, 0.15, 0.25]
+  duration_min: 20
+  # 工程补充：每颗种子默认插入的事件组数。确定稿只规定“按种子插入事件”。
+  groups_per_seed: 1
+  group_size: 4
+
+online:
+  observation_interval_s: 10
+  eta_cumulative_trigger_s: 60
+  departure_slack_trigger_s: 30
+  energy_margin_trigger_kwh: 0.02
+  budgets_s: [1, 3, 5]
+  # 3 秒配额示例：快速核验最多 0.6 秒，终检与生成指令预留 0.3 秒
+  fast_verify_fraction: 0.20
+  final_check_reserve_fraction: 0.10
+  beam_k: 8
+
+offline:
+  name: TD-SynHGS
+  time_limit_s:
+    customers_50: 180
+    customers_100: 600
+  mu: 25
+  lambda: 40
+  formal_seeds: 10
+  preexperiment_seeds: 3
+  # 开发集仅为 R101-50 的种子 0 和 1，正式评价不得使用
+  development_instance: R101-50
+  development_seeds: [0, 1]
+
+parcels:
+  # k = 40.4 / Q̄_50，Q̄_50 由三组 50 客户原始需求总量计算，不在此手填
+  target_mean_mass_50_kg: 40.4
+  reference_mean_mass_100_kg: 80.8
+
+# 以下是确定稿没有写死、但程序必须取值的工程补充。
+engineering:
+  # 工程补充，不是确定稿里的场景规则：Solomon 坐标没有规定米制比例尺。
+  solomon_unit_m: 200
+  grid_spacing_m: 1000
+  access_node_merge_m: 1.0
+  # 正式种子避开开发种子 0、1
+  formal_seed_ids: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+  preexperiment_seed_ids: [2, 3, 4]
+  # 成本里 L_T、L_ε 用公里；T 为各车从 8:00 到回库的秒数之和；E 为无人机消耗电量 kWh
+  cost_distance_unit: km
+  cost_time_aggregation: sum_of_truck_duty_seconds
