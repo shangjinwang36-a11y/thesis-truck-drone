@@ -89,7 +89,7 @@ def _run_one(row: dict, output: Path, params, scale) -> None:
         "快速ALNS": fast_alns,
         "仅原站等待": wait_only,
     }[row["online"]]
-    outcome = replay(solved.plan, world, events, policy, row["budget_s"])
+    outcome = replay(solved.plan, world, events, policy, row["budget_s"], seed=row["seed"])
     target = folder / row["offline"] / row["online"] / f"a{row['amplitude']}_b{row['budget_s']}.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(

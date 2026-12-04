@@ -11,6 +11,7 @@ depot_out / depot_in 不参与窗口、电量判断（进库没有接机）。
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
 
 from .margins import assess_safety
@@ -39,7 +40,45 @@ class ReplayOutcome:
     log: list[ReplayLog] = field(default_factory=list)
 
 
-def replay(plan: Plan, world: World, events: tuple[SpeedEvent, ...], policy, budget_s: float) -> ReplayOutcome:
+def call_policy(policy, plan, world, events, t_now: float, budget_s: float, seed: int | None, affected, critical, reasons, previous):
+    """把回放上下文传给在线方法。只有签名里有 seed 的方法（快速 ALNS）才收到实验种子。"""
+    kwargs = {
+        "affected_ids": affected,
+        "critical_stops": critical,
+        "reasons": reasons,
+        "previous_etas": previous,
+    }
+    try:
+        params = inspect.signature(policy).parameters
+    except (TypeError, ValueError):
+        params = None
+    if params is not None:
+        if "seed" in params:
+            kwargs["seed"] = plan.seed if seed is None else seed
+        if not any(item.kind is inspect.Parameter.VAR_KEYWORD for item in params.values()):
+            kwargs = {key: value for key, value in kwargs.items() if key in params}
+        return policy(plan, world, events, t_now, budget_s, **kwargs)
+    try:
+        return policy(
+            plan, world, events, t_now, budget_s,
+            seed=plan.seed if seed is None else seed,
+            affected_ids=affected,
+            critical_stops=critical,
+            reasons=reasons,
+            previous_etas=previous,
+        )
+    except TypeError:
+        return policy(plan, world, events, t_now, budget_s)
+
+
+def replay(
+    plan: Plan,
+    world: World,
+    events: tuple[SpeedEvent, ...],
+    policy,
+    budget_s: float,
+    seed: int | None = None,
+) -> ReplayOutcome:
     params = world.params
     t = 0.0
     committed = plan
@@ -78,16 +117,10 @@ def replay(plan: Plan, world: World, events: tuple[SpeedEvent, ...], policy, bud
         review = bool(reasons) and (newly_visible or cumulative + 1e-9 >= params.eta_trigger_s)
         if review and not (hold_failed and reasons == ["hard"]):
             affected, critical = infer_affected(pred, world, reasons, last_eta)
-            try:
-                instr: Instruction = policy(
-                    committed, world, events, t, budget_s,
-                    affected_ids=affected,
-                    critical_stops=critical,
-                    reasons=reasons,
-                    previous_etas=last_eta,
-                )
-            except TypeError:
-                instr = policy(committed, world, events, t, budget_s)
+            instr: Instruction = call_policy(
+                policy, committed, world, events, t, budget_s, seed,
+                affected, critical, reasons, last_eta,
+            )
             ok = bool(instr.result and instr.result.feasible and instr.kind not in {"infeasible", "layer1_failed"})
             log.append(
                 ReplayLog(

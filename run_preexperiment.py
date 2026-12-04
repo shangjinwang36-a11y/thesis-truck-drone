@@ -149,7 +149,14 @@ def main() -> None:
             clear_route_cache()
             packed = get_offline(row, params, scale)
             events = get_events(row, packed, params)
-            outcome = replay(packed["solved"].plan, packed["world"], events, POLICIES[row["online"]], row["budget_s"])
+            outcome = replay(
+                packed["solved"].plan,
+                packed["world"],
+                events,
+                POLICIES[row["online"]],
+                row["budget_s"],
+                seed=row["seed"],
+            )
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(
                 json.dumps(

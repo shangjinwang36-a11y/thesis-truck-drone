@@ -151,7 +151,11 @@ def _online(instance: str, seed: int, budget: float, method: str, time_limit: fl
     best = td_synhgs(world, time_limit, seed)
     events = _attach_plan_events(world, best.plan, folder, seed, best.result)
     started = time.perf_counter()
-    instr = _policy(method)(best.plan, world, events, 0.0, budget)
+    policy = _policy(method)
+    if method == "fast-alns":
+        instr = policy(best.plan, world, events, 0.0, budget, seed=seed)
+    else:
+        instr = policy(best.plan, world, events, 0.0, budget)
     print(
         f"{instr.method} {instr.kind} feasible={bool(instr.result and instr.result.feasible)} "
         f"elapsed={time.perf_counter() - started:.3f}s"
@@ -165,7 +169,7 @@ def _replay(instance, seed, budget, method, offline, time_limit) -> None:
     else:
         solved = q_hgalns(world, time_limit, seed)
     events = _attach_plan_events(world, solved.plan, _folder(instance, seed, None), seed, solved.result)
-    outcome = replay(solved.plan, world, events, _policy(method), budget)
+    outcome = replay(solved.plan, world, events, _policy(method), budget, seed=seed)
     print(
         f"回放 {offline} × {method} feasible={outcome.final.feasible} "
         f"cost={outcome.final.cost:.3f} triggers={len(outcome.log)}"

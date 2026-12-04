@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import random
 import time
 from copy import deepcopy
 from dataclasses import dataclass
@@ -402,44 +403,99 @@ def fast_alns(
     events,
     t_now: float,
     budget_s: float,
-    seed: int = 0,
+    seed: int | None = None,
     affected_ids: list[int] | None = None,
     critical_stops: list[tuple] | None = None,
     reasons: list[str] | None = None,
     previous_etas: dict | None = None,
 ) -> Instruction:
-    """对照：相同事件与相同预算下的快速 ALNS。不是本文方法。不转单、不取消客户。"""
-    import random
+    """对照：相同事件与相同 1/3/5 秒预算下的快速 ALNS。不是本文方法。
 
+    按当前已可见的实现车速重算后，若整班仍可行且尚未完成的接机窗口、电量都够
+    （与本文方法同一条零界：U−r < 0、电量余量 < 0，或 simulate 判不可行），就保持原计划。
+    审视本身（事件可见或到站累计变化）不构成改计划的理由。
+
+    需要修复时，在终检预留之前抽样邻域，直到预算用完。邻域是通用的交换、反转、
+    并入航次，再加上与本文方法相同类别的途中动作：尚未离站的原站等待、未放飞航次的
+    连续放飞里程、避开已可见事件弧的改路、改约到本车客户点（含已访问点的额外停靠）、
+    同车两机回收顺序。不转单、不取消、不跨车、不改写已放飞航次的放飞弧和里程。
+
+    接受规则与 `_rank` 相同：先恢复可行且窗口、电量都够，再费用，费用基本相同时
+    保留更多合法空运客户。预算内一直保留最好的现任方案，包括仍可行的原计划；
+    到时返回该方案，不把已经可行的方案丢掉再报不可行。
+    """
+    del critical_stops, reasons, previous_etas
     started = time.perf_counter()
     wall = started + budget_s
     params = world.params
     _, reserve_s = split_budget(budget_s, params.fast_verify_fraction, params.final_reserve_fraction)
-    deadline = min(wall - reserve_s, started + max(0.01, budget_s - reserve_s))
+    search_deadline = min(wall - reserve_s, started + max(0.01, budget_s - reserve_s))
     speed = SpeedModel(world.params, events, t_now)
-    rng = random.Random(seed + int(t_now))
+    rng_seed = plan.seed if seed is None else int(seed)
+    rng = random.Random(rng_seed + int(t_now))
     try:
         base = simulate(plan, world, speed, deadline=wall)
-        current = plan
-        best = None
-        while True:
-            check_deadline(deadline)
-            trial = _alns_move(current, world, rng, t_now, base)
-            scored = simulate(trial, world, speed, deadline=wall)
-            if scored.feasible and not _rewrote_past_launch(
-                scored,
-                {(item["truck_id"], tuple(item["customers"])): (item["arc"], item["mileage"]) for item in base.launches},
-                t_now,
-            ):
-                checked = _final_check(trial, world, events, t_now, started, budget_s, reserve_s)
-                if checked is not None and checked.feasible:
-                    return Instruction("fast_alns", "快速ALNS", trial, checked, time.perf_counter() - started)
-                best = trial
-            if rng.random() < 0.3:
-                current = trial
-        return Instruction("infeasible", "快速ALNS", plan, None, time.perf_counter() - started)
     except DeadlineExceeded:
         return Instruction("infeasible", "快速ALNS", plan, None, time.perf_counter() - started, "已到在线时限")
+    if not assess_safety(base, t_now).needs_repair:
+        checked = _final_check(plan, world, events, t_now, started, budget_s, reserve_s)
+        result = checked if checked is not None and checked.feasible else base
+        return Instruction(
+            "maintain",
+            "快速ALNS",
+            plan,
+            result,
+            time.perf_counter() - started,
+            "重算后仍可行，接机窗口和电量都够",
+        )
+    best_plan = plan
+    best_result = base
+    best_key = _rank(base, plan)
+    current = plan
+    current_result = base
+    base_launch = {
+        (item["truck_id"], tuple(item["customers"])): (item["arc"], item["mileage"])
+        for item in base.launches
+    }
+    step = 0
+    try:
+        while True:
+            check_deadline(search_deadline)
+            # 偶数步从原计划扰动，奇数步从当前最好的可行方案扰动。
+            # 这样第一次找到的可行邻域不会把更简单的原计划修复挤出搜索。
+            if step % 2 == 0 or current is plan:
+                source, source_result = plan, base
+            else:
+                source, source_result = current, current_result
+            step += 1
+            trial = _alns_move(
+                source,
+                world,
+                rng,
+                t_now,
+                source_result,
+                events,
+                deadline=search_deadline,
+                affected_ids=affected_ids,
+            )
+            if trial is source:
+                continue
+            try:
+                scored = simulate(trial, world, speed, deadline=search_deadline)
+            except DeadlineExceeded:
+                break
+            if _rewrote_past_launch(scored, base_launch, t_now) or _lost_past_launch(scored, base, t_now):
+                continue
+            key = _rank(scored, trial)
+            # 不可行邻域不替换现任方案。原计划若仍可行，就留在现任里，直到出现严格更优的可行方案。
+            if scored.feasible and key < best_key:
+                best_plan, best_result, best_key = trial, scored, key
+                current, current_result = trial, scored
+    except DeadlineExceeded:
+        pass
+    return _finish_alns(
+        best_plan, best_result, plan, base, world, events, t_now, started, budget_s, reserve_s,
+    )
 
 
 def wait_only(
@@ -581,6 +637,17 @@ def _rewrote_past_launch(scored: SimResult, base_launch: dict, t_now: float) -> 
     return False
 
 
+def _lost_past_launch(scored: SimResult, base: SimResult, t_now: float) -> bool:
+    """已放飞航次必须仍出现在重算结果里，不能把已经发生的分离从轨迹里抹掉。"""
+    seen = {(item["truck_id"], tuple(item["customers"])) for item in scored.launches}
+    for item in base.launches:
+        if item["t_sep"] + 1e-6 >= t_now:
+            continue
+        if (item["truck_id"], tuple(item["customers"])) not in seen:
+            return True
+    return False
+
+
 def _truck(plan: Plan, truck_id: int) -> TruckRoute:
     for truck in plan.trucks:
         if truck.truck_id == truck_id:
@@ -604,7 +671,13 @@ def _active_event_arcs(events, t_now: float) -> frozenset[int]:
     return frozenset(arcs)
 
 
-def _launch_options(world: World, truck: TruckRoute, sortie: Sortie, speed: SpeedModel):
+def _launch_options(
+    world: World,
+    truck: TruckRoute,
+    sortie: Sortie,
+    speed: SpeedModel,
+    deadline: float | None = None,
+):
     if sortie.launch_leg == 0:
         origin = world.depot_node
     else:
@@ -612,7 +685,7 @@ def _launch_options(world: World, truck: TruckRoute, sortie: Sortie, speed: Spee
     if sortie.launch_leg >= len(truck.stops):
         return
     dest = world.customers[truck.stops[sortie.launch_leg].customer_id].node
-    path = shortest_path(world.network, origin, dest, 0.0, speed)
+    path = shortest_path(world.network, origin, dest, 0.0, speed, deadline=deadline)
     if not path.ok:
         return
     ordered = []
@@ -764,63 +837,366 @@ def _remap_sorties_by_customer(sorties: list[Sortie], old_stops: list[Stop], new
     return updated
 
 
-def _alns_move(plan: Plan, world: World, rng, t_now: float, result: SimResult | None = None) -> Plan:
-    """只在同一辆车上调整尚未执行的任务，不转单、不取消客户、不丢掉已有航次。"""
-    trial = deepcopy(plan)
-    options = [t for t in trial.trucks if len(t.stops) >= 2 or t.sorties]
-    if not options:
-        return trial
-    truck = rng.choice(options)
-    old_stops = list(truck.stops)
-    launched = []
-    if result is not None:
-        launched = [s for s in truck.sorties if _sortie_launched(s, result, t_now, truck.truck_id)]
-        launched_cids = {c for s in launched for c in s.customers}
-        departed = {
-            tr.customer_id
-            for tr in result.traces
-            if tr.truck_id == truck.truck_id and tr.customer_id is not None and tr.departure_s <= t_now + 1e-6
-        }
-        future = [i for i, stop in enumerate(truck.stops) if stop.customer_id not in departed]
-    else:
-        launched_cids = set()
-        future = list(range(len(truck.stops)))
-    kind = rng.randrange(3)
-    if kind == 0 and len(future) >= 2:
-        i, j = rng.sample(future, 2)
-        truck.stops[i], truck.stops[j] = truck.stops[j], truck.stops[i]
-    elif kind == 1 and len(future) >= 3:
-        a, b = sorted(rng.sample(future, 2))
-        truck.stops[a:b] = list(reversed(truck.stops[a:b]))
-    elif kind == 2 and truck.sorties:
-        # 把一名尚未执行的地送客户并入本车已有航次，不删客户。
-        from .construct import _try_append_customer
+def _finish_alns(best_plan, best_result, plan, base, world, events, t_now, started, budget_s, reserve_s) -> Instruction:
+    """到时或搜索结束后交付现任方案。可行现任方案不会被终检失败改写成不可行。"""
+    if best_result is None or not best_result.feasible:
+        return Instruction(
+            "infeasible",
+            "快速ALNS",
+            plan,
+            base,
+            time.perf_counter() - started,
+            "没有可行修复",
+        )
+    checked = _final_check(best_plan, world, events, t_now, started, budget_s, reserve_s)
+    result = checked if checked is not None and checked.feasible else best_result
+    kind = "maintain" if best_plan is plan else "fast_alns"
+    note = "保持原计划" if best_plan is plan else "预算内按接受规则保留的最好方案"
+    return Instruction(kind, "快速ALNS", best_plan, result, time.perf_counter() - started, note)
 
-        appended = _try_append_customer(trial, truck, world, rng, SpeedModel(world.params))
-        if appended is not None:
-            appended.method = "快速ALNS"
-            return appended
+
+def _editable_trucks(plan: Plan, affected_ids: list[int] | None) -> list[TruckRoute]:
+    if not affected_ids:
+        return list(plan.trucks)
+    chosen = [truck for truck in plan.trucks if truck.truck_id in set(affected_ids)]
+    return chosen or list(plan.trucks)
+
+
+def _future_stop_indices(truck: TruckRoute, result: SimResult | None, t_now: float) -> list[int]:
+    if result is None:
+        return list(range(len(truck.stops)))
+    departed = set()
+    for tr in result.traces:
+        if tr.truck_id != truck.truck_id or tr.kind != "customer":
+            continue
+        if tr.departure_s <= t_now + 1e-6 and tr.stop_index is not None:
+            departed.add(tr.stop_index)
+    return [index for index in range(len(truck.stops)) if index not in departed]
+
+
+def _swap_indexed_dict(mapping: dict, i: int, j: int) -> dict:
+    updated = dict(mapping)
+    first = updated.pop(i, None)
+    second = updated.pop(j, None)
+    if first is not None:
+        updated[j] = first
+    if second is not None:
+        updated[i] = second
+    return updated
+
+
+def _reverse_indexed_dict(mapping: dict, start: int, stop: int) -> dict:
+    updated = dict(mapping)
+    keys = list(range(start, stop))
+    values = [updated.get(key) for key in keys]
+    for key in keys:
+        updated.pop(key, None)
+    for key, value in zip(keys, reversed(values)):
+        if value is not None:
+            updated[key] = value
+    return updated
+
+
+def _restore_launched_and_remap(truck: TruckRoute, old_stops: list[Stop], result: SimResult | None, t_now: float) -> bool:
     remapped = _remap_sorties_by_customer(truck.sorties, old_stops, truck.stops)
     if remapped is None:
-        return deepcopy(plan)
-    # 已放飞航次不得改放飞弧和里程。
-    if result is not None:
-        fixed = []
-        for new, old in zip(remapped, truck.sorties):
-            if _sortie_launched(old, result, t_now, truck.truck_id):
-                fixed.append(
-                    Sortie(old.drone_slot, list(old.customers), old.launch_leg, old.launch_arc, old.launch_mileage, new.recovery_index, old.swap_before)
+        return False
+    fixed = []
+    for new, old in zip(remapped, truck.sorties):
+        if result is not None and _sortie_launched(old, result, t_now, truck.truck_id):
+            fixed.append(
+                Sortie(
+                    old.drone_slot,
+                    list(old.customers),
+                    old.launch_leg,
+                    old.launch_arc,
+                    old.launch_mileage,
+                    new.recovery_index,
+                    old.swap_before,
                 )
-            else:
-                fixed.append(new)
-        remapped = fixed
-    truck.sorties = remapped
-    trial.method = "快速ALNS"
-    # 不得丢掉任何客户。
-    if set(trial.all_customers()) != set(plan.all_customers()) or len(trial.all_customers()) != len(plan.all_customers()):
-        return deepcopy(plan)
-    # 不得把客户转到他车。
-    for before, after in zip(plan.trucks, trial.trucks):
-        if set(before.assigned_customers()) != set(after.assigned_customers()):
-            return deepcopy(plan)
+            )
+        else:
+            fixed.append(new)
+    truck.sorties = fixed
+    return True
+
+
+def _midshift_legal(before: Plan, after: Plan, world: World, result: SimResult | None, t_now: float) -> bool:
+    """途中硬约束：不转单、不取消、不跨车、接机仍在本车客户点、已放飞航次的放飞不变。"""
+    if len(before.trucks) != len(after.trucks):
+        return False
+    if set(after.all_customers()) != set(before.all_customers()):
+        return False
+    if len(after.all_customers()) != len(before.all_customers()):
+        return False
+    before_sorties = sum(len(truck.sorties) for truck in before.trucks)
+    after_sorties = sum(len(truck.sorties) for truck in after.trucks)
+    if before_sorties and after_sorties == 0:
+        return False
+    for old, new in zip(before.trucks, after.trucks):
+        if old.truck_id != new.truck_id:
+            return False
+        if set(old.assigned_customers()) != set(new.assigned_customers()):
+            return False
+        owned = set(new.assigned_customers())
+        for sortie in new.sorties:
+            if not 0 <= sortie.recovery_index < len(new.stops):
+                return False
+            cid = new.stops[sortie.recovery_index].customer_id
+            if cid not in world.customers or cid not in owned:
+                return False
+        if result is None:
+            continue
+        used: set[int] = set()
+        for sortie in old.sorties:
+            if not _sortie_launched(sortie, result, t_now, old.truck_id):
+                continue
+            match = None
+            for index, cand in enumerate(new.sorties):
+                if index in used:
+                    continue
+                if cand.drone_slot == sortie.drone_slot and list(cand.customers) == list(sortie.customers):
+                    match = cand
+                    used.add(index)
+                    break
+            if match is None:
+                return False
+            if match.launch_arc != sortie.launch_arc or abs(match.launch_mileage - sortie.launch_mileage) > 1e-3:
+                return False
+    return True
+
+
+def _alns_swap(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del world, events, speed, deadline
+    options = []
+    for truck in _editable_trucks(plan, affected_ids):
+        future = _future_stop_indices(truck, result, t_now)
+        if len(future) >= 2:
+            options.append((truck.truck_id, future))
+    if not options:
+        return None
+    truck_id, future = rng.choice(options)
+    i, j = rng.sample(future, 2)
+    trial = deepcopy(plan)
+    truck = _truck(trial, truck_id)
+    old_stops = list(truck.stops)
+    truck.stops[i], truck.stops[j] = truck.stops[j], truck.stops[i]
+    truck.waits = _swap_indexed_dict(truck.waits, i, j)
+    if not _restore_launched_and_remap(truck, old_stops, result, t_now):
+        return None
     return trial
+
+
+def _alns_reverse(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del world, events, speed, deadline
+    options = []
+    for truck in _editable_trucks(plan, affected_ids):
+        future = _future_stop_indices(truck, result, t_now)
+        if len(future) >= 3:
+            options.append((truck.truck_id, future))
+    if not options:
+        return None
+    truck_id, future = rng.choice(options)
+    future_set = set(future)
+    a, b = sorted(rng.sample(future, 2))
+    if b - a < 2 or any(index not in future_set for index in range(a, b)):
+        return None
+    trial = deepcopy(plan)
+    truck = _truck(trial, truck_id)
+    old_stops = list(truck.stops)
+    truck.stops[a:b] = list(reversed(truck.stops[a:b]))
+    truck.waits = _reverse_indexed_dict(truck.waits, a, b)
+    if not _restore_launched_and_remap(truck, old_stops, result, t_now):
+        return None
+    return trial
+
+
+def _alns_append(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del events
+    from .construct import _append_at
+
+    choices = []
+    for truck in _editable_trucks(plan, affected_ids):
+        future = set(_future_stop_indices(truck, result, t_now))
+        hosts = [
+            sortie
+            for sortie in truck.sorties
+            if result is None or not _sortie_launched(sortie, result, t_now, truck.truck_id)
+        ]
+        if not hosts:
+            continue
+        for index in future:
+            stop = truck.stops[index]
+            if not stop.ground:
+                continue
+            mass = world.mass(stop.customer_id)
+            if mass > world.params.drone_kg + 1e-9:
+                continue
+            for host in hosts:
+                if sum(world.mass(c) for c in host.customers) + mass <= world.params.drone_kg + 1e-9:
+                    choices.append((truck, index, host))
+    if not choices:
+        return None
+    truck, index, host = rng.choice(choices)
+    return _append_at(plan, truck, index, host, world, speed, deadline, rng)
+
+
+def _alns_wait(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del events, speed, deadline
+    extras = (30.0, 60.0, min(120.0, world.params.extra_dwell_s))
+    options = []
+    for truck in _editable_trucks(plan, affected_ids):
+        for index in _future_stop_indices(truck, result, t_now):
+            current = float(truck.waits.get(index, 0.0))
+            for extra in extras:
+                if abs(current - extra) > 1e-6:
+                    options.append((truck.truck_id, index, extra))
+    if not options:
+        return None
+    truck_id, index, extra = rng.choice(options)
+    trial = deepcopy(plan)
+    _truck(trial, truck_id).waits[index] = extra
+    return trial
+
+
+def _alns_relaunch(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del events
+    options = []
+    for truck in _editable_trucks(plan, affected_ids):
+        for sortie in truck.sorties:
+            if result is not None and _sortie_launched(sortie, result, t_now, truck.truck_id):
+                continue
+            for arc_id, mileage in _launch_options(world, truck, sortie, speed, deadline):
+                if arc_id == sortie.launch_arc and abs(mileage - sortie.launch_mileage) <= 1e-3:
+                    continue
+                options.append((truck.truck_id, sortie, arc_id, mileage))
+    if not options:
+        return None
+    truck_id, prototype, arc_id, mileage = rng.choice(options)
+    trial = deepcopy(plan)
+    edited = _sortie(trial, truck_id, prototype)
+    if edited is None:
+        return None
+    edited.launch_arc = arc_id
+    edited.launch_mileage = mileage
+    return trial
+
+
+def _alns_reroute(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del world, speed, deadline
+    hot = _active_event_arcs(events, t_now)
+    if not hot:
+        return None
+    options = []
+    for truck in _editable_trucks(plan, affected_ids):
+        started = _legs_started(result, truck.truck_id, t_now) if result is not None else set()
+        stored = getattr(truck, "leg_bans", None) or {}
+        for leg in range(len(truck.stops) + 1):
+            if leg in started:
+                continue
+            if set(hot) <= set(stored.get(leg, ())):
+                continue
+            options.append((truck.truck_id, leg))
+    if not options:
+        return None
+    truck_id, leg = rng.choice(options)
+    trial = deepcopy(plan)
+    target = _truck(trial, truck_id)
+    stored = dict(getattr(target, "leg_bans", None) or {})
+    stored[leg] = tuple(sorted(set(stored.get(leg, ())) | set(hot)))
+    target.leg_bans = stored
+    return trial
+
+
+def _alns_retarget(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del events
+    from .construct import _rebind_sorties
+
+    options = []
+    for truck in _editable_trucks(plan, affected_ids):
+        if result is not None and truck_entered_depot(result, truck.truck_id, t_now):
+            continue
+        open_index = first_open_stop_index(truck, result, t_now)
+        for sortie in truck.sorties:
+            if result is not None and recovery_already_done(result, truck, sortie, t_now):
+                continue
+            launched = result is not None and _sortie_launched(sortie, result, t_now, truck.truck_id)
+            min_index = open_index if launched or open_index > sortie.launch_leg else sortie.launch_leg
+            for target in iter_recovery_targets(truck, world, min_index=min_index, allow_insert=True):
+                if target.kind == "existing" and target.index == sortie.recovery_index:
+                    continue
+                options.append((truck.truck_id, sortie, target, launched))
+    if not options:
+        return None
+    truck_id, prototype, target, launched = rng.choice(options)
+    return apply_recovery(
+        plan,
+        truck_id,
+        prototype,
+        target,
+        world,
+        _rebind_sorties,
+        speed,
+        deadline,
+        keep_launch=launched,
+    )
+
+
+def _alns_reorder(plan, world, rng, t_now, result, events, speed, deadline, affected_ids):
+    del world, events, speed, deadline
+    options = []
+    for truck in _editable_trucks(plan, affected_ids):
+        future = set(_future_stop_indices(truck, result, t_now))
+        for index, stop in enumerate(truck.stops):
+            if index not in future:
+                continue
+            slots = [sortie.drone_slot for sortie in truck.sorties if sortie.recovery_index == index]
+            if len(set(slots)) < 2:
+                continue
+            forward = list(slots)
+            backward = list(reversed(slots))
+            current = list(getattr(stop, "_recovery_order", None) or forward)
+            desired = backward if current == forward else forward
+            if desired == current:
+                continue
+            options.append((truck.truck_id, index, desired))
+    if not options:
+        return None
+    truck_id, index, order = rng.choice(options)
+    trial = deepcopy(plan)
+    _truck(trial, truck_id).stops[index]._recovery_order = order
+    return trial
+
+
+def _alns_move(
+    plan: Plan,
+    world: World,
+    rng,
+    t_now: float,
+    result: SimResult | None = None,
+    events=(),
+    deadline: float | None = None,
+    affected_ids: list[int] | None = None,
+) -> Plan:
+    """同一辆车的尚未执行任务上抽一个邻域动作。失败时返回原计划对象，不转单、不取消客户。"""
+    speed = SpeedModel(world.params, tuple(events) if events else (), t_now)
+    operators = [
+        _alns_swap,
+        _alns_reverse,
+        _alns_append,
+        _alns_wait,
+        _alns_relaunch,
+        _alns_reroute,
+        _alns_retarget,
+        _alns_reorder,
+    ]
+    rng.shuffle(operators)
+    for op in operators:
+        trial = op(plan, world, rng, t_now, result, events, speed, deadline, affected_ids)
+        if trial is None:
+            continue
+        if not _midshift_legal(plan, trial, world, result, t_now):
+            continue
+        trial.method = "快速ALNS"
+        return trial
+    return plan
