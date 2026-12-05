@@ -18,7 +18,7 @@ from td_synhgs.online import (
     layer1,
     paper_policy,
 )
-from td_synhgs.simulate import simulate
+from td_synhgs.simulate import SimResult, StopTrace, simulate
 from td_synhgs.speeds import SpeedEvent, SpeedModel
 
 
@@ -268,3 +268,193 @@ def test_beam_does_not_drop_a_better_incumbent(monkeypatch):
     assert instr.plan is origin
     assert instr.result is not None and instr.result.feasible
     assert instr.result.cost == pytest.approx(10.0)
+
+
+def _ranked_result(feasible: bool, cost: float, window: list[dict], command_s: float = 1.0e9) -> SimResult:
+    trace = StopTrace(0, 1, "customer", 10.0, 40.0, 80.0, command_s, window, 0.2, 0)
+    return SimResult(
+        feasible,
+        [] if feasible else ["window"],
+        cost,
+        cost,
+        1.0,
+        1.0,
+        0.0,
+        40.0,
+        0.1,
+        [trace],
+        [40.0],
+    )
+
+
+def test_search_returns_the_feasible_incumbent_not_no_repair(monkeypatch):
+    """一旦有可行修复，正常结束也必须交回它，不能收尾改成「没有可行修复」。"""
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    cheap = _window_plan()
+    cheap.trucks[0].sorties[0].recovery_index = 0
+    cheap._tag = "cheap"
+    worse = deepcopy(cheap)
+    worse.trucks[0].waits[0] = 30.0
+    worse._tag = "worse"
+    calls = {}
+    cheap_result = _ranked_result(True, 100.0, [{"U": 80.0, "r": 20.0, "sigma": 30.0}])
+
+    def fake_layer1(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return Instruction("move_recovery", "本文在线方法-第一层", cheap, cheap_result, 0.01, "改约接机点")
+
+    def fake_improve(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return Instruction("wait", "本文在线方法-第一层", worse, _ranked_result(True, 180.0, [{"U": 80.0, "r": 20.0, "sigma": 30.0}]), 0.01, "改约接机点；本站等待")
+
+    def fake_beam(plan, *args, **kwargs):
+        del args, kwargs
+        calls["beam"] = plan
+        return Instruction("infeasible", "本文在线方法-束搜索", plan, None, 0.01, "没有更好的束搜索方案")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args, kwargs
+        if getattr(plan, "_tag", "") == "cheap":
+            return cheap_result
+        return _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+
+    monkeypatch.setattr("td_synhgs.online.layer1", fake_layer1)
+    monkeypatch.setattr("td_synhgs.online._improve_incumbent", fake_improve)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    instr = paper_policy(origin, world, (), 0.0, 3.0)
+    assert calls["beam"] is cheap
+    assert instr.plan is cheap
+    assert instr.result is not None and instr.result.feasible
+    assert instr.result.cost == pytest.approx(100.0)
+    assert instr.kind != "infeasible"
+    assert "没有可行修复" not in (instr.note or "")
+
+
+def test_longer_budget_does_not_drop_a_feasible_incumbent(monkeypatch):
+    """同一修复下，5 秒不能比 1 秒更差，也不能把已经可行的方案搜没。"""
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    cheap = _window_plan()
+    cheap._tag = "cheap"
+    dear = deepcopy(cheap)
+    dear.trucks[0].waits[1] = 60.0
+    dear._tag = "dear"
+    t_now = 100.0
+    # 已完成的坏窗口在 t=0 会把便宜方案判成“不够”，在决策时刻则不再计入。
+    cheap_window = [{"U": 0.0, "r": 10.0, "sigma": 30.0}]
+    dear_window = [{"U": 200.0, "r": 20.0, "sigma": 30.0}]
+    cheap_result = _ranked_result(True, 1517.79, cheap_window)
+    dear_result = _ranked_result(True, 1562.67, dear_window)
+
+    def fake_layer1(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return Instruction("move_recovery", "本文在线方法-第一层", cheap, cheap_result, 0.01, "改约接机点")
+
+    def fake_improve(plan, result, kind, note, *args, **kwargs):
+        del plan, result, kind, note, args, kwargs
+        return Instruction("move_recovery", "本文在线方法-第一层", cheap, cheap_result, 0.01, "改约接机点")
+
+    def fake_beam(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return Instruction("beam", "本文在线方法-束搜索", dear, dear_result, 0.01, "K=8")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args, kwargs
+        tag = getattr(plan, "_tag", "")
+        if tag == "cheap":
+            return cheap_result
+        if tag == "dear":
+            return dear_result
+        return _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+
+    monkeypatch.setattr("td_synhgs.online.layer1", fake_layer1)
+    monkeypatch.setattr("td_synhgs.online._improve_incumbent", fake_improve)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    short = paper_policy(origin, world, (), t_now, 1.0)
+    long = paper_policy(origin, world, (), t_now, 5.0)
+    assert short.result is not None and short.result.feasible
+    assert long.result is not None and long.result.feasible
+    assert short.plan is cheap and long.plan is cheap
+    assert long.result.cost <= short.result.cost + 1e-6
+    assert long.result.cost == pytest.approx(1517.79)
+    assert "没有可行修复" not in (long.note or "")
+    assert "K=8" not in (long.note or "")
+
+
+def test_dearer_beam_does_not_replace_a_cheaper_local_repair(monkeypatch):
+    """更贵的 K=8 不能换掉更便宜、而且在当前时刻窗口已经够的局部修复。"""
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    local = _window_plan()
+    local.trucks[0].sorties[0].launch_mileage = 800.0
+    local._tag = "local"
+    beam_plan = deepcopy(local)
+    beam_plan.trucks[0].waits[0] = 30.0
+    beam_plan._tag = "beam"
+    t_now = 100.0
+    local_result = _ranked_result(True, 1517.79, [{"U": 0.0, "r": 10.0, "sigma": 30.0}])
+    beam_result = _ranked_result(True, 1562.67, [{"U": 200.0, "r": 20.0, "sigma": 30.0}])
+    assert _helpers._rank(local_result, local) > _helpers._rank(beam_result, beam_plan)
+    assert _helpers._rank(local_result, local, t_now) < _helpers._rank(beam_result, beam_plan, t_now)
+
+    def fake_layer1(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return Instruction("relaunch", "本文在线方法-第一层", local, local_result, 0.01, "重选连续放飞里程")
+
+    def fake_improve(plan, result, kind, note, *args, **kwargs):
+        del result, kind, note, args, kwargs
+        return Instruction("relaunch", "本文在线方法-第一层", plan, local_result, 0.01, "重选连续放飞里程")
+
+    def fake_beam(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return Instruction("beam", "本文在线方法-束搜索", beam_plan, beam_result, 0.01, "K=8")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args, kwargs
+        tag = getattr(plan, "_tag", "")
+        if tag == "local":
+            return local_result
+        if tag == "beam":
+            return beam_result
+        return _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+
+    monkeypatch.setattr("td_synhgs.online.layer1", fake_layer1)
+    monkeypatch.setattr("td_synhgs.online._improve_incumbent", fake_improve)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    instr = paper_policy(origin, world, (), t_now, 5.0)
+    assert instr.plan is local
+    assert instr.result is not None and instr.result.feasible
+    assert instr.result.cost == pytest.approx(1517.79)
+    assert instr.kind != "infeasible"
+    assert "K=8" not in (instr.note or "")
+    assert "没有可行修复" not in (instr.note or "")
+
+
+def test_relaunch_deadline_does_not_skip_recovery(monkeypatch):
+    """重选放飞的最短路到时，不能取消后面的改约接机。"""
+    world = _world()
+    plan = _window_plan()
+    calls = []
+
+    def exploding_launch(*args, **kwargs):
+        del args, kwargs
+        calls.append("launch")
+        raise DeadlineExceeded()
+
+    def record_apply(*args, **kwargs):
+        del args, kwargs
+        calls.append("apply")
+        return None
+
+    monkeypatch.setattr("td_synhgs.online._launch_options", exploding_launch)
+    monkeypatch.setattr("td_synhgs.online.apply_recovery", record_apply)
+    layer1(plan, world, (), 0.0, 1.0, compose=False)
+    assert "launch" in calls
+    assert "apply" in calls

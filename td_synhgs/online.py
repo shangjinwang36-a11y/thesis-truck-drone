@@ -2,7 +2,9 @@
 
 本文方法先做第一层局部修复。终检预留之前若还有时间，就在已找到的修复上
 继续组合同一类合法局部动作，再从当前现任方案做限时束搜索。两条搜索都按
-`_rank` 保留最好，不在第一条可行处停下；到时返回已有可行方案。
+当前时刻的 `_rank` 保留最好，不在第一条可行处停下，也不用更差的候选覆盖
+已经可行的方案；到时返回已有可行方案。分阶段时限同时约束最短路和改约接机，
+避免前一类动作把后面的修复整段挤掉。
 快速 ALNS 和仅原站等待是对照，不是本文方法。终检计入在线预算。
 """
 
@@ -66,7 +68,8 @@ def paper_policy(
     修复仍是分层局部修复加限时束搜索 K=8：本站等待、重选放飞里程、改尚未执行路段、
     改约接机点、同车回收顺序。第一层先尽快得到可行修复；终检预留之前若还有时间，
     就以该修复为现任方案继续组合这些动作，再从现任方案做束搜索。两条搜索都按
-    `_rank` 更新，不在第一次成功时返回。到时返回至今最好的可行方案。
+    当前时刻的 `_rank` 更新，不在第一次成功时返回，也不把已经更优的可行方案
+    换成更差的后续动作或束搜索。到时返回至今最好的可行方案。
     """
     started = time.perf_counter()
     wall = started + budget_s
@@ -79,7 +82,7 @@ def paper_policy(
         nonlocal best
         if instr is None or instr.result is None or not instr.result.feasible:
             return
-        if best is None or _rank(instr.result, instr.plan) < _rank(best.result, best.plan):
+        if best is None or _rank(instr.result, instr.plan, t_now) < _rank(best.result, best.plan, t_now):
             best = instr
 
     def deliver(instr: Instruction) -> Instruction:
@@ -123,9 +126,8 @@ def paper_policy(
         )
         if layer.result is not None and layer.result.feasible:
             remember(layer)
-        incumbent_plan = plan
-        if layer.result is not None and layer.result.feasible:
-            incumbent_plan = layer.plan
+        # 束搜索从接受规则下最好的可行方案出发。第一层或组合改进若没被接受，不能把出发点换走。
+        incumbent_plan = best.plan if best is not None else plan
         seen = getattr(layer, "_seen", None)
 
         def compose(seed_plan: Plan, seed_result: SimResult, seed_kind: str, seed_note: str) -> None:
@@ -147,8 +149,10 @@ def paper_policy(
                 started=started,
             )
             seen = getattr(improved, "_seen", seen)
-            if improved.result is not None and improved.result.feasible:
-                remember(improved)
+            if improved.result is None or not improved.result.feasible:
+                return
+            remember(improved)
+            if best is improved:
                 incumbent_plan = improved.plan
 
         # 已经有可行修复才把剩余时间用来压费用。还没有可行修复时先把时间留给束搜索。
@@ -171,7 +175,8 @@ def paper_policy(
             )
             if beamed.kind == "beam" and beamed.result is not None and beamed.result.feasible:
                 remember(beamed)
-                if beamed.plan is not incumbent_plan and time.perf_counter() < search_deadline - 0.005:
+                if best is beamed and time.perf_counter() < search_deadline - 0.005:
+                    incumbent_plan = beamed.plan
                     compose(beamed.plan, beamed.result, "beam", beamed.note)
         if best is None or best.result is None or not best.result.feasible:
             return Instruction("infeasible", "本文在线方法", plan, base, time.perf_counter() - started, "没有可行修复")
@@ -196,9 +201,13 @@ def drone_customer_count(plan: Plan) -> int:
     return sum(len(sortie.customers) for truck in plan.trucks for sortie in truck.sorties)
 
 
-def _rank(result: SimResult, plan: Plan) -> tuple:
-    """接受规则：先可行且窗口、电量都够；再费用优先；费用本质相同时优先更多合法空运客户。"""
-    status = assess_safety(result)
+def _rank(result: SimResult, plan: Plan, t_now: float = 0.0) -> tuple:
+    """接受规则：先可行且窗口、电量都够；再费用优先；费用本质相同时优先更多合法空运客户。
+
+    `t_now` 默认 0，与快速 ALNS 现有调用一致。本文方法传入决策时刻，已经完成的接机
+    不再把更便宜的修复判成“窗口不够”，从而被更贵的束搜索换掉。
+    """
+    status = assess_safety(result, t_now)
     good = result.feasible and not status.window_insufficient and not status.energy_insufficient
     return (0 if good else 1, 0 if result.feasible else 1, round(result.cost, 6), -drone_customer_count(plan))
 
@@ -345,7 +354,14 @@ def _iter_local_repairs(
             for sortie in truck.sorties:
                 if (truck.truck_id, tuple(sortie.customers)) not in future_launches and source.launches:
                     continue
-                for arc_id, mileage in _launch_options(world, truck, sortie, speed, route_deadline):
+                if expired():
+                    return
+                try:
+                    # 最短路只许用到本阶段结束。到时结束这一类动作，后面的改约接机仍要试。
+                    options = list(_launch_options(world, truck, sortie, speed, route_deadline))
+                except DeadlineExceeded:
+                    return
+                for arc_id, mileage in options:
                     if expired():
                         return
                     trial = deepcopy(plan)
@@ -490,7 +506,7 @@ def _improve_incumbent(
     current_result = result
     current_kind = kind if kind in _LOCAL_KINDS else "layer1_failed"
     current_note = note or ""
-    current_key = _rank(result, plan)
+    current_key = _rank(result, plan, t_now)
     hard = False
     while not hard and time.perf_counter() < deadline - 0.005:
         sweep_start = time.perf_counter()
@@ -513,7 +529,7 @@ def _improve_incumbent(
             best_move = None
             for move_kind, trial, move_note in _iter_local_repairs(
                 current_plan, current_result, world, events, t_now, speed, until,
-                kinds=(kind_name,), path_deadline=deadline,
+                kinds=(kind_name,), path_deadline=until,
             ):
                 if time.perf_counter() >= until:
                     break
@@ -527,7 +543,7 @@ def _improve_incumbent(
                     break
                 if status != "ok" or scored is None:
                     continue
-                key = _rank(scored, trial)
+                key = _rank(scored, trial, t_now)
                 if best_move is None or key < best_move[0]:
                     best_move = (key, trial, scored, move_kind, move_note)
             if best_move is not None and best_move[0] < current_key:
@@ -595,7 +611,7 @@ def layer1(
             if time.perf_counter() > until:
                 continue
             for move_kind, trial, note in _iter_local_repairs(
-                plan, base, world, events, t_now, speed, until, kinds=(kind_name,), path_deadline=deadline,
+                plan, base, world, events, t_now, speed, until, kinds=(kind_name,), path_deadline=until,
             ):
                 if time.perf_counter() > until:
                     break
@@ -609,7 +625,7 @@ def layer1(
                     break
                 if status != "ok" or scored is None:
                     continue
-                key = _rank(scored, trial)
+                key = _rank(scored, trial, t_now)
                 if best_any is None or key < best_any[0]:
                     best_any = (key, trial, scored, move_kind, note)
                 if scored.feasible and (best_feas is None or key < best_feas[0]):
@@ -619,7 +635,7 @@ def layer1(
     instr = _layer_instruction(best_feas, plan, base, started, t_now)
     if best_feas is not None:
         seed = best_feas
-    elif best_any is not None and best_any[0] < _rank(base, plan):
+    elif best_any is not None and best_any[0] < _rank(base, plan, t_now):
         seed = best_any
     else:
         seed = None
@@ -653,7 +669,7 @@ def layer1(
     improved._seen = seen  # type: ignore[attr-defined]
     if improved.result is None or not improved.result.feasible:
         return instr
-    if best_feas is not None and not (_rank(improved.result, improved.plan) < best_feas[0]):
+    if best_feas is not None and not (_rank(improved.result, improved.plan, t_now) < best_feas[0]):
         return instr
     improved_note = improved.note or ""
     if _is_good(improved.result, t_now) and improved.plan is not plan:
@@ -716,7 +732,7 @@ def beam_search(
         return Instruction("infeasible", "本文在线方法-束搜索", plan, base, time.perf_counter() - started, "没有受影响车辆")
     best_plan = plan
     best_result = base
-    best_key = _rank(base, plan)
+    best_key = _rank(base, plan, t_now)
     current = plan
     current_result = base
     try:
@@ -724,7 +740,7 @@ def beam_search(
             check_deadline(wall)
             truck_plan = current
             truck_result = current_result
-            truck_key = _rank(current_result, current)
+            truck_key = _rank(current_result, current, t_now)
             truck = _truck(current, truck_id)
             fixed, pending, kept_sorties = _split_remaining(truck, current_result, t_now)
             limit = min(4, len(pending))
@@ -748,7 +764,7 @@ def beam_search(
                         if _rewrote_past_launch(scored, base_launch, t_now):
                             continue
                         if depth == limit - 1 and scored.feasible:
-                            key = _rank(scored, trial)
+                            key = _rank(scored, trial, t_now)
                             if key < truck_key:
                                 truck_plan, truck_result, truck_key = trial, scored, key
                             if key < best_key:
@@ -761,7 +777,7 @@ def beam_search(
             current, current_result = truck_plan, truck_result
     except DeadlineExceeded:
         pass
-    if best_result is not None and best_result.feasible and best_plan is not plan and _rank(best_result, best_plan) < _rank(base, plan):
+    if best_result is not None and best_result.feasible and best_plan is not plan and _rank(best_result, best_plan, t_now) < _rank(base, plan, t_now):
         return Instruction("beam", "本文在线方法-束搜索", best_plan, best_result, time.perf_counter() - started, f"K={k}")
     return Instruction("infeasible", "本文在线方法-束搜索", plan, base, time.perf_counter() - started)
 
