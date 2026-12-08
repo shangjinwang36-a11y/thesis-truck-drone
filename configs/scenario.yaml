@@ -94,8 +94,8 @@ online:
   beam_k: 8
 
 offline:
-  # 本文离线方法是 DPSA（动态规划与模拟退火的融合）。下面的 μ、λ 只给对照 TD-SynHGS。
-  name: DPSA
+  # 本文离线方法是 CAF（时钟拍卖融合）。下面的 μ、λ 只给对照 TD-SynHGS。
+  name: CAF
   time_limit_s:
     customers_50: 180
     customers_100: 600

@@ -27,16 +27,23 @@ def test_the_same_feasible_contract_saves_more_labor_while_the_truck_is_slow():
     assert early > late
 
 
-def test_metropolis_accepts_improvement_and_rejects_a_cold_deterioration():
-    from td_synhgs.dpsa import DpsaFusion, accept_metropolis
+def test_auction_raises_the_price_of_the_feasible_slot_only():
+    from td_synhgs.clock_auction import ClockAuction, bid_once
 
-    assert accept_metropolis(-1.0, 10.0, 0.99) is True
-    assert accept_metropolis(0.0, 10.0, 0.99) is True
-    assert accept_metropolis(50.0, 1e-9, 0.5) is False
+    def value_of(person, obj):
+        if obj == "late":
+            return None
+        return 10.0 if person == 1 else 4.0
+
+    prices, assignment, placed = bid_once(1, ["early", "late"], value_of, {}, {})
+    assert placed is True
+    assert assignment[1] == "early"
+    assert prices["early"] > 0.0
+    prices, assignment, _placed = bid_once(2, ["early", "late"], value_of, prices, assignment)
+    assert assignment[2] == "early"
+    assert 1 not in assignment or assignment.get(1) != "early"
     host = make_world("C101-50", 60, load_params())
-    assert host.params.offline_name == "DPSA"
-    paper = DpsaFusion(host, 1, method_name=host.params.offline_name)
-    assert paper.method == "DPSA"
-    moved = __import__("td_synhgs.dpsa", fromlist=["relocate"]).relocate((1, 2, 3, 4), 2, 0)
-    assert moved[0] == 2 and set(moved) == {1, 2, 3, 4}
+    assert host.params.offline_name == "CAF"
+    paper = ClockAuction(host, 1, method_name=host.params.offline_name)
+    assert paper.method == "CAF"
     assert td_synhgs is not None
