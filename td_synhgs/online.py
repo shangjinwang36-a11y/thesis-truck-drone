@@ -1,6 +1,13 @@
 """事件驱动的在线重排。
 
-本文方法先做第一层局部修复；修不好且还没到最晚发令时刻，才做限时束搜索。
+本文方法先做第一层局部修复。终检预留之前若还有时间，就在已找到的修复上
+继续组合同一类合法局部动作，再从当前现任方案做限时束搜索。两条搜索都按
+当前时刻的 `_rank` 保留最好，不在第一条可行处停下，也不用更差的候选覆盖
+已经可行的方案；到时返回已有可行方案。分阶段时限按最短预算的搜索窗口
+取一拍，更长预算先重复这一拍。前面几类动作不再越过阶段截止；贴着墙钟的
+那一次评分可以用终检预留。最长预算在对齐次长预算之后若还没有可行解，剩余
+时间按整段时限把被短拍掐断的动作做完。束搜索没有接上时，不在还有预算时
+写成没有可行修复。
 快速 ALNS 和仅原站等待是对照，不是本文方法。终检计入在线预算。
 """
 
@@ -11,7 +18,7 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 
-from .deadline import DeadlineExceeded, check_deadline
+from .deadline import DeadlineExceeded, active_limit, arm_wall, check_deadline, disarm_wall
 from .plan import Plan, Sortie, Stop, TruckRoute, World
 from .recovery import (
     apply_recovery,
@@ -61,68 +68,194 @@ def paper_policy(
 
     用户选定规则：按当前已可见的实现车速重算后，整班仍可行且尚未完成的接机窗口、
     电量都够，就保持原计划；只有接机窗口不够、电量不够或整班不可行时才修复。
-    修复由轻到重：本站等待、重选放飞里程、改尚未执行路段的路径、改约接机点；
-    第一层修不好且未过最晚发令时刻，再做限时束搜索 K=8。
+    修复仍是分层局部修复加限时束搜索 K=8：本站等待、重选放飞里程、改尚未执行路段、
+    改约接机点、同车回收顺序。第一层先尽快得到可行修复；终检预留之前若还有时间，
+    就以该修复为现任方案继续组合这些动作，再从现任方案做束搜索。两条搜索都按
+    当前时刻的 `_rank` 更新，不在第一次成功时返回，也不把已经更优的可行方案
+    换成更差的后续动作或束搜索。到时返回至今最好的可行方案。
     """
     started = time.perf_counter()
     wall = started + budget_s
     params = world.params
     fast_s, reserve_s = split_budget(budget_s, params.fast_verify_fraction, params.final_reserve_fraction)
-    try:
-        base = simulate(plan, world, SpeedModel(params, events, t_now), deadline=wall)
-        if not assess_safety(base, t_now).needs_repair:
-            return Instruction("maintain", "本文在线方法", plan, base, time.perf_counter() - started, "重算后仍可行，接机窗口和电量都够")
-        pool: list[Instruction] = []
-        # 第一层可以用到终检预留之前的全部时间；束搜索用第一层剩下的时间。
-        del fast_s
-        layer = layer1(plan, world, events, t_now, max(0.05, budget_s - reserve_s), deadline=wall - reserve_s)
-        if layer.kind != "maintain" and layer.result is not None and layer.plan is not plan:
-            pool.append(layer)
-        if layer.kind not in {"maintain", "layer1_failed"} and _is_good(layer.result, t_now):
-            checked = _final_check(layer.plan, world, events, t_now, started, budget_s, reserve_s)
-            if _is_good(checked, t_now):
-                layer.result = checked
-                layer.elapsed_s = time.perf_counter() - started
-                layer.method = "本文在线方法"
-                return layer
-            if _is_good(layer.result, t_now):
-                layer.elapsed_s = time.perf_counter() - started
-                layer.method = "本文在线方法"
-                return layer
-        remaining = wall - reserve_s - time.perf_counter()
-        ids = affected_ids
-        crit = critical_stops
-        if ids is None:
-            ids, crit = infer_affected(base, world, reasons, previous_etas)
-        if remaining > 0.01 and _command_still_open(base, t_now, crit, ids):
-            beamed = beam_search(
-                plan, world, events, t_now, remaining, beam_k or params.beam_k,
-                affected_ids=ids, deadline=wall - reserve_s,
+    best: Instruction | None = None
+    base: SimResult | None = None
+    previous_wall = arm_wall(wall)
+
+    def remember(instr: Instruction | None) -> None:
+        nonlocal best
+        if instr is None or instr.result is None or not instr.result.feasible:
+            return
+        if best is None or _rank(instr.result, instr.plan, t_now) < _rank(best.result, best.plan, t_now):
+            best = instr
+
+    def deliver(instr: Instruction) -> Instruction:
+        checked = _final_check(instr.plan, world, events, t_now, started, budget_s, reserve_s)
+        if instr.result is not None and checked is not None and checked.feasible:
+            if _is_good(checked, t_now) or not _is_good(instr.result, t_now):
+                instr.result = checked
+        instr.elapsed_s = time.perf_counter() - started
+        instr.method = "本文在线方法"
+        if instr.result is not None and _is_good(instr.result, t_now):
+            if instr.plan is plan:
+                instr.kind = "maintain"
+                instr.note = "重算后仍可行，接机窗口和电量都够"
+            elif instr.kind in {"layer1_failed", "infeasible", "fallback"}:
+                instr.kind = _operator_kind_from_note(instr.note)
+            return instr
+        if instr.result is not None and instr.result.feasible:
+            same = instr.plan is plan
+            detail = instr.note or instr.kind
+            instr.kind = "fallback"
+            instr.note = (
+                "保底：" + ("原计划仍可行，但" if same else f"采用{detail}，但")
+                + "没有找到让接机窗口和电量都够的方案（" + assess_safety(instr.result, t_now).summary() + "）"
             )
-            if beamed.result is not None and beamed.plan is not plan:
-                pool.append(beamed)
-            if _is_good(beamed.result, t_now):
-                checked = _final_check(beamed.plan, world, events, t_now, started, budget_s, reserve_s)
-                if _is_good(checked, t_now):
-                    beamed.result = checked
-                beamed.elapsed_s = time.perf_counter() - started
-                beamed.method = "本文在线方法"
-                return beamed
-        # 保底：没有让窗口、电量都够的方案时，取最好的可行修复；原计划若其实可行也参与比较。
-        options = [c for c in pool if c.result is not None and c.result.feasible]
-        if base.feasible:
-            options.append(Instruction("fallback", "本文在线方法", plan, base, 0.0, "原计划"))
-        if options:
-            best = min(options, key=lambda c: _rank(c.result, c.plan))
-            same = best.plan is plan
-            return Instruction(
-                "fallback", "本文在线方法", best.plan, best.result, time.perf_counter() - started,
-                "保底：" + ("原计划仍可行，但" if same else f"采用{best.note or best.kind}，但")
-                + "没有找到让接机窗口和电量都够的方案（" + assess_safety(best.result, t_now).summary() + "）",
-            )
+            return instr
         return Instruction("infeasible", "本文在线方法", plan, base, time.perf_counter() - started, "没有可行修复")
-    except DeadlineExceeded:
-        return Instruction("infeasible", "本文在线方法", plan, None, time.perf_counter() - started, "已到在线时限")
+
+    try:
+        try:
+            base = simulate(plan, world, SpeedModel(params, events, t_now), deadline=wall)
+            if not assess_safety(base, t_now).needs_repair:
+                return Instruction("maintain", "本文在线方法", plan, base, time.perf_counter() - started, "重算后仍可行，接机窗口和电量都够")
+            if base.feasible:
+                remember(Instruction("fallback", "本文在线方法", plan, base, 0.0, "原计划"))
+            # 第一层先用一拍分阶段时限尽快得到可行修复；更长预算重复这一拍，
+            # 而不是把等待和重选放飞按总预算拉长。快速核验比例不再单独卡死第一层。
+            del fast_s
+            search_deadline = wall - reserve_s
+            period = _fixed_period(params)
+            span = search_deadline - started
+            # 搜索窗口放得下两拍时，先留出最后一拍给束搜索。束搜索没用完时再把剩余时间还给局部搜索。
+            local_cutoff = search_deadline - period if span > period + 0.02 else search_deadline
+            # 最长预算先走完次长预算的搜索（1/3/5 秒时，5 秒先对齐 3 秒），
+            # 仍无可行解时，剩余时间按整段时限把被短拍掐断的动作做完。
+            reserve_frac = float(params.final_reserve_fraction)
+            ladder = sorted(float(item) for item in params.budgets_s if float(item) > 0.0)
+            prefix_budget = max((item for item in ladder if item < budget_s - 1e-6), default=None)
+            use_wide_tail = (
+                prefix_budget is not None
+                and bool(ladder)
+                and budget_s >= ladder[-1] - 1e-6
+                and span > prefix_budget * (1.0 - reserve_frac) + 0.5
+            )
+            if use_wide_tail:
+                stage_deadline = min(search_deadline, started + prefix_budget * (1.0 - reserve_frac))
+                stage_span = stage_deadline - started
+                stage_cutoff = stage_deadline - period if stage_span > period + 0.02 else stage_deadline
+            else:
+                stage_deadline = search_deadline
+                stage_cutoff = local_cutoff
+            layer = layer1(
+                plan, world, events, t_now, max(0.05, budget_s - reserve_s),
+                deadline=search_deadline, compose=False, known_base=base,
+            )
+            if layer.result is not None and layer.result.feasible:
+                remember(layer)
+            # 束搜索从接受规则下最好的可行方案出发。第一层或组合改进若没被接受，不能把出发点换走。
+            incumbent_plan = best.plan if best is not None else plan
+            seen = getattr(layer, "_seen", None)
+
+            def compose(
+                seed_plan: Plan,
+                seed_result: SimResult | None,
+                seed_kind: str,
+                seed_note: str,
+                deadline: float,
+                schedule: str = "period",
+            ) -> None:
+                nonlocal incumbent_plan, seen
+                if seed_result is None or time.perf_counter() >= deadline - 0.005:
+                    return
+                improved = _improve_incumbent(
+                    seed_plan,
+                    seed_result,
+                    seed_kind,
+                    seed_note,
+                    world,
+                    events,
+                    t_now,
+                    deadline,
+                    seen=seen,
+                    origin_plan=plan,
+                    origin_result=base,
+                    started=started,
+                    schedule=schedule,
+                )
+                seen = getattr(improved, "_seen", seen)
+                if improved.result is None or not improved.result.feasible:
+                    return
+                remember(improved)
+                if best is improved:
+                    incumbent_plan = improved.plan
+
+            def seed_of(layer_instr: Instruction) -> tuple[Plan, SimResult | None, str, str]:
+                return (
+                    getattr(layer_instr, "_seed_plan", layer_instr.plan),
+                    getattr(layer_instr, "_seed_result", layer_instr.result if layer_instr.result is not None else base),
+                    getattr(layer_instr, "_seed_kind", layer_instr.kind),
+                    getattr(layer_instr, "_seed_note", layer_instr.note),
+                )
+
+            # 还没有可行修复时也继续局部搜索：更长预算要先做完较短预算已经走到的动作。
+            if time.perf_counter() < stage_cutoff - 0.005:
+                compose(*seed_of(layer), stage_cutoff)
+            remaining = stage_deadline - time.perf_counter()
+            ids = affected_ids
+            crit = critical_stops
+            if ids is None:
+                ids, crit = infer_affected(base, world, reasons, previous_etas)
+            beamed: Instruction | None = None
+            if remaining > 0.01 and _command_still_open(base, t_now, crit, ids):
+                beamed = beam_search(
+                    incumbent_plan, world, events, t_now, remaining, beam_k or params.beam_k,
+                    affected_ids=ids, deadline=stage_deadline,
+                )
+                if beamed.kind == "beam" and beamed.result is not None and beamed.result.feasible:
+                    remember(beamed)
+                    if best is beamed and time.perf_counter() < stage_deadline - 0.005:
+                        incumbent_plan = beamed.plan
+                        compose(beamed.plan, beamed.result, "beam", beamed.note, stage_deadline)
+            # 留给束搜索的这一段如果没有产生可行解，不能把这段预算空掉再报「没有可行修复」。
+            # 已经有可行解时不再重开一轮，避免把已经接受的修复换掉。
+            if (
+                (best is None or best.result is None or not best.result.feasible)
+                and time.perf_counter() < stage_deadline - 0.02
+            ):
+                compose(*seed_of(layer), stage_deadline)
+            # 5 秒在对齐 3 秒之后仍无可行解：按预实验的整段比例把剩余时间给后面的动作，
+            # 而不是再用 0.9 秒的短拍把同一次改约反复掐断。
+            if (
+                use_wide_tail
+                and (best is None or best.result is None or not best.result.feasible)
+                and time.perf_counter() < search_deadline - 0.02
+            ):
+                compose(*seed_of(layer), search_deadline, schedule="absolute")
+                tail = search_deadline - time.perf_counter()
+                if tail > 0.01 and _command_still_open(base, t_now, crit, ids):
+                    beamed = beam_search(
+                        incumbent_plan, world, events, t_now, tail, beam_k or params.beam_k,
+                        affected_ids=ids, deadline=search_deadline,
+                    )
+                    if beamed.kind == "beam" and beamed.result is not None and beamed.result.feasible:
+                        remember(beamed)
+            if best is None or best.result is None or not best.result.feasible:
+                note = "已到在线时限" if time.perf_counter() >= search_deadline - 1e-9 else "没有可行修复"
+                return Instruction("infeasible", "本文在线方法", plan, base, time.perf_counter() - started, note)
+            return deliver(best)
+        except DeadlineExceeded:
+            if best is not None and best.result is not None and best.result.feasible:
+                best.elapsed_s = time.perf_counter() - started
+                best.method = "本文在线方法"
+                if _is_good(best.result, t_now) and best.kind in {"layer1_failed", "infeasible", "fallback"}:
+                    best.kind = _operator_kind_from_note(best.note)
+                elif not _is_good(best.result, t_now) and best.kind in {"layer1_failed", "infeasible"}:
+                    best.kind = "fallback"
+                return best
+            return Instruction("infeasible", "本文在线方法", plan, base, time.perf_counter() - started, "已到在线时限")
+    finally:
+        disarm_wall(previous_wall)
 
 
 def layer_baseline(plan, world, events, t_now, deadline: float | None = None) -> SimResult:
@@ -133,18 +266,468 @@ def drone_customer_count(plan: Plan) -> int:
     return sum(len(sortie.customers) for truck in plan.trucks for sortie in truck.sorties)
 
 
-def _rank(result: SimResult, plan: Plan) -> tuple:
-    """接受规则：先可行且窗口、电量都够；再费用优先；费用本质相同时优先更多合法空运客户。"""
-    status = assess_safety(result)
+def _rank(result: SimResult, plan: Plan, t_now: float = 0.0) -> tuple:
+    """接受规则：先可行且窗口、电量都够；再费用优先；费用本质相同时优先更多合法空运客户。
+
+    `t_now` 默认 0，与快速 ALNS 现有调用一致。本文方法传入决策时刻，已经完成的接机
+    不再把更便宜的修复判成“窗口不够”，从而被更贵的束搜索换掉。
+    """
+    status = assess_safety(result, t_now)
     good = result.feasible and not status.window_insufficient and not status.energy_insufficient
     return (0 if good else 1, 0 if result.feasible else 1, round(result.cost, 6), -drone_customer_count(plan))
 
 
-def layer1(plan: Plan, world: World, events: tuple[SpeedEvent, ...], t_now: float, budget_s: float, deadline: float | None = None) -> Instruction:
-    """毫秒到约一两百毫秒的局部修复，不是完整重搜。
+_LOCAL_KINDS = ("wait", "relaunch", "reroute", "move_recovery", "reorder")
+# 一拍内五类动作的累计比例。比例乘的是最短预算的搜索窗口，不是本次总预算。
+_PHASES = (
+    ("wait", 0.3),
+    ("relaunch", 0.55),
+    ("reroute", 0.7),
+    ("move_recovery", 0.95),
+    ("reorder", None),
+)
+
+
+def _fixed_period(params) -> float:
+    """一拍 = 配置里最短在线预算扣掉终检预留。1/3/5 秒时是 0.9 秒。"""
+    reserve = float(params.final_reserve_fraction)
+    ladder = [float(item) for item in params.budgets_s if float(item) > 0.0]
+    base = min(ladder) if ladder else 1.0
+    return max(0.05, base * (1.0 - reserve))
+
+
+# 已经开始的一次评分可以越过本阶段截止这么多，用来吸收同一输入的耗时抖动。
+# 固定 0.10 秒，不随总预算放大，所以 5 秒的第一拍仍和 1 秒对齐。
+_INFLIGHT_GRACE_S = 0.10
+
+
+def _phase_path_deadline(until: float, sweep_end: float) -> float:
+    """生成下一个候选的最短路时限。
+
+    前面几类动作停在本阶段截止，不能靠宽限吃掉后面的改约。一拍末尾的动作
+    最多再给已经开始的那次最短路 0.10 秒。
+    """
+    if until < sweep_end - 0.20:
+        return until
+    wall = active_limit()
+    late = until + _INFLIGHT_GRACE_S
+    if wall is not None:
+        late = min(late, wall)
+    return late
+
+
+def _score_deadline(until: float, sweep_end: float) -> float:
+    """给已经交回来的候选评分。
+
+    这一拍本身已经贴着本次调用的墙钟时，评分可以用掉终检预留，避免差几十毫秒
+    就从可行变成「已到在线时限」。更早的拍仍只加固定的 0.10 秒。
+    """
+    late = _phase_path_deadline(until, sweep_end)
+    wall = active_limit()
+    if wall is not None and sweep_end >= wall - 0.25 and until >= sweep_end - 0.20:
+        return wall
+    return late
+
+
+def _phase_deadline(
+    started: float,
+    deadline: float,
+    fraction: float | None,
+    window_end: float | None = None,
+) -> float:
+    bound = deadline if window_end is None else min(deadline, window_end)
+    if fraction is None:
+        return bound
+    span = bound - started
+    if span <= 0.0:
+        return started
+    return min(deadline, started + span * fraction)
+
+
+def _plan_signature(plan: Plan) -> tuple:
+    trucks = []
+    for truck in plan.trucks:
+        stops = tuple((stop.customer_id, bool(stop.ground)) for stop in truck.stops)
+        sorties = tuple(
+            (
+                sortie.drone_slot,
+                tuple(sortie.customers),
+                sortie.launch_leg,
+                sortie.launch_arc,
+                round(float(sortie.launch_mileage), 3),
+                sortie.recovery_index,
+                bool(sortie.swap_before),
+            )
+            for sortie in truck.sorties
+        )
+        waits = tuple(sorted((int(index), round(float(extra), 3)) for index, extra in truck.waits.items()))
+        bans = tuple(
+            sorted(
+                (int(leg), tuple(arcs))
+                for leg, arcs in (getattr(truck, "leg_bans", None) or {}).items()
+            )
+        )
+        orders = tuple(
+            (index, tuple(getattr(stop, "_recovery_order", None) or ()))
+            for index, stop in enumerate(truck.stops)
+            if getattr(stop, "_recovery_order", None)
+        )
+        trucks.append((truck.truck_id, stops, sorties, waits, bans, orders))
+    return tuple(trucks)
+
+
+def _append_note(previous: str, extra: str) -> str:
+    if not extra:
+        return previous
+    if not previous:
+        return extra
+    parts = previous.split("；")
+    if extra in parts:
+        return previous
+    return previous + "；" + extra
+
+
+def _operator_kind_from_note(note: str) -> str:
+    labels = (
+        ("调整同车", "reorder"),
+        ("改约接机", "move_recovery"),
+        ("改尚未执行", "reroute"),
+        ("重选连续放飞", "relaunch"),
+        ("本站等待", "wait"),
+    )
+    last_at = -1
+    last_kind = "relaunch"
+    for label, kind in labels:
+        found = (note or "").rfind(label)
+        if found >= last_at and found >= 0:
+            last_at = found
+            last_kind = kind
+    return last_kind
+
+
+def _launch_map(result: SimResult | None) -> dict:
+    if result is None:
+        return {}
+    return {
+        (item["truck_id"], tuple(item["customers"])): (item["arc"], item["mileage"])
+        for item in result.launches
+    }
+
+
+def _iter_local_repairs(
+    plan: Plan,
+    source: SimResult,
+    world: World,
+    events,
+    t_now: float,
+    speed: SpeedModel,
+    until: float,
+    kinds: tuple[str, ...] | None = None,
+    path_deadline: float | None = None,
+):
+    """逐个产生 `plan` 上的合法局部修复。
+
+    只有本文方法自己的五类动作：本站等待、重选放飞里程、改尚未执行路段、
+    改约接机点、同车两机回收顺序。不产生交换、逆序或追加这类通用邻域。
+    """
+    allowed = set(kinds) if kinds is not None else set(_LOCAL_KINDS)
+    route_deadline = until if path_deadline is None else path_deadline
+    future_stops = {
+        (tr.truck_id, tr.stop_index)
+        for tr in source.traces
+        if tr.kind == "customer" and tr.stop_index is not None and tr.departure_s + 1e-6 >= t_now
+    }
+    future_launches = {
+        (item["truck_id"], tuple(item["customers"]))
+        for item in source.launches
+        if item["t_sep"] + 1e-6 >= t_now
+    }
+
+    def expired() -> bool:
+        return time.perf_counter() > until
+
+    if "wait" in allowed and not expired():
+        trace_of = {
+            (tr.truck_id, tr.stop_index): tr
+            for tr in source.traces
+            if tr.kind == "customer" and tr.stop_index is not None
+        }
+
+        def _wait_priority(key: tuple) -> tuple:
+            tr = trace_of.get(key)
+            bad = 1
+            if tr is not None:
+                if any(float(w["U"]) - float(w["r"]) < -1e-6 for w in tr.window):
+                    bad = 0
+                elif tr.energy_margin_kwh is not None and tr.energy_margin_kwh < -1e-9:
+                    bad = 0
+            return (bad, tr.arrival_s if tr is not None else float("inf"))
+
+        for truck_id, stop_index in sorted(future_stops, key=_wait_priority):
+            for extra in (30.0, 60.0, min(120.0, world.params.extra_dwell_s)):
+                if expired():
+                    return
+                trial = deepcopy(plan)
+                target = _truck(trial, truck_id)
+                target.waits[stop_index] = target.waits.get(stop_index, 0.0) + extra
+                yield ("wait", trial, "本站等待")
+
+    if "relaunch" in allowed and not expired():
+        for truck in plan.trucks:
+            for sortie in truck.sorties:
+                if (truck.truck_id, tuple(sortie.customers)) not in future_launches and source.launches:
+                    continue
+                if expired():
+                    return
+                try:
+                    # 最短路只许用到本阶段结束。到时结束这一类动作，后面的改约接机仍要试。
+                    options = list(_launch_options(world, truck, sortie, speed, route_deadline))
+                except DeadlineExceeded:
+                    return
+                for arc_id, mileage in options:
+                    if expired():
+                        return
+                    trial = deepcopy(plan)
+                    edited = _sortie(trial, truck.truck_id, sortie)
+                    if edited is None:
+                        continue
+                    edited.launch_arc = arc_id
+                    edited.launch_mileage = mileage
+                    yield ("relaunch", trial, "重选连续放飞里程")
+
+    if "reroute" in allowed and not expired():
+        hot = _active_event_arcs(events, t_now)
+        if hot:
+            for truck in plan.trucks:
+                started_legs = _legs_started(source, truck.truck_id, t_now)
+                for leg in range(len(truck.stops) + 1):
+                    if leg in started_legs or expired():
+                        continue
+                    trial = deepcopy(plan)
+                    target = _truck(trial, truck.truck_id)
+                    stored = dict(getattr(target, "leg_bans", None) or {})
+                    stored[leg] = tuple(sorted(set(stored.get(leg, ())) | set(hot)))
+                    target.leg_bans = stored
+                    yield ("reroute", trial, "改尚未执行路段的路径")
+
+    if "move_recovery" in allowed and not expired():
+        from .construct import _rebind_sorties
+
+        for truck in plan.trucks:
+            if expired() or truck_entered_depot(source, truck.truck_id, t_now):
+                continue
+            open_index = first_open_stop_index(truck, source, t_now)
+            for sortie in list(truck.sorties):
+                if recovery_already_done(source, truck, sortie, t_now):
+                    continue
+                launched = not (
+                    (truck.truck_id, tuple(sortie.customers)) in future_launches or not source.launches
+                )
+                min_index = open_index if launched or open_index > sortie.launch_leg else sortie.launch_leg
+                targets = iter_recovery_targets(truck, world, min_index=min_index, allow_insert=True)
+                for target in targets:
+                    if expired():
+                        return
+                    if target.kind == "existing" and target.index == sortie.recovery_index:
+                        continue
+                    try:
+                        trial = apply_recovery(
+                            plan,
+                            truck.truck_id,
+                            sortie,
+                            target,
+                            world,
+                            _rebind_sorties,
+                            speed,
+                            route_deadline,
+                            keep_launch=launched,
+                        )
+                    except DeadlineExceeded:
+                        return
+                    if trial is None:
+                        continue
+                    yield ("move_recovery", trial, "改约接机点")
+
+    if "reorder" in allowed and not expired():
+        for truck in plan.trucks:
+            for index, stop in enumerate(truck.stops):
+                slots = [s.drone_slot for s in truck.sorties if s.recovery_index == index]
+                if len(slots) < 2 or expired():
+                    continue
+                trial = deepcopy(plan)
+                target_stop = _truck(trial, truck.truck_id).stops[index]
+                target_stop._recovery_order = list(reversed(slots))  # type: ignore[attr-defined]
+                yield ("reorder", trial, "调整同车两机回收顺序")
+
+
+def _score_local(
+    trial: Plan,
+    world: World,
+    speed: SpeedModel,
+    until: float,
+    deadline: float,
+    seen: set,
+    base_launch: dict,
+    t_now: float,
+    origin_plan: Plan | None = None,
+    origin_result: SimResult | None = None,
+    sweep_end: float | None = None,
+) -> tuple[str, SimResult | None]:
+    signature = _plan_signature(trial)
+    if signature in seen:
+        return "skip", None
+    if origin_plan is not None and not _midshift_legal(origin_plan, trial, world, origin_result, t_now):
+        seen.add(signature)
+        return "skip", None
+    seen.add(signature)
+    try:
+        # 阶段截止已经拦住了下一次候选。贴着墙钟的这一次评分可以用终检预留。
+        bound = until if sweep_end is None else sweep_end
+        scored = simulate(trial, world, speed, deadline=_score_deadline(until, bound))
+    except DeadlineExceeded:
+        # 这次没评完。更长的连续时限还要能再试，不能当成已经否决。
+        seen.discard(signature)
+        if time.perf_counter() >= deadline - 1e-9:
+            return "hard", None
+        return "phase", None
+    if _rewrote_past_launch(scored, base_launch, t_now):
+        return "skip", None
+    return "ok", scored
+
+
+def _layer_instruction(best, plan: Plan, base: SimResult, started: float, t_now: float) -> Instruction:
+    elapsed = time.perf_counter() - started
+    if best is None:
+        return Instruction("layer1_failed", "本文在线方法-第一层", plan, base, elapsed, "第一层没有找到可行修复")
+    _, chosen, scored, kind, note = best
+    if _is_good(scored, t_now):
+        return Instruction(kind, "本文在线方法-第一层", chosen, scored, elapsed, note)
+    return Instruction(
+        "layer1_failed", "本文在线方法-第一层", chosen, scored, elapsed,
+        "第一层只有仍不够的可行修复：" + note,
+    )
+
+
+def _improve_incumbent(
+    plan: Plan,
+    result: SimResult,
+    kind: str,
+    note: str,
+    world: World,
+    events,
+    t_now: float,
+    deadline: float,
+    seen: set | None = None,
+    origin_plan: Plan | None = None,
+    origin_result: SimResult | None = None,
+    started: float | None = None,
+    schedule: str = "period",
+) -> Instruction:
+    """在现任方案上继续组合局部动作，直到时限或一整轮都没有 `_rank` 改进。"""
+    started = time.perf_counter() if started is None else started
+    seen = set() if seen is None else seen
+    seen.add(_plan_signature(plan))
+    origin_plan = plan if origin_plan is None else origin_plan
+    origin_result = result if origin_result is None else origin_result
+    speed = SpeedModel(world.params, events, t_now)
+    base_launch = _launch_map(origin_result)
+    current_plan = plan
+    current_result = result
+    current_kind = kind if kind in _LOCAL_KINDS else "layer1_failed"
+    current_note = note or ""
+    current_key = _rank(result, plan, t_now)
+    hard = False
+    period = _fixed_period(world.params)
+    absolute = schedule == "absolute"
+    while not hard and time.perf_counter() < deadline - 0.005:
+        sweep_start = started if absolute else time.perf_counter()
+        window_end = deadline if absolute else min(deadline, time.perf_counter() + period)
+        if window_end <= time.perf_counter() + 0.005:
+            break
+        improved = False
+        hit_end = False
+        for kind_name, fraction in _PHASES:
+            if hard:
+                break
+            until = _phase_deadline(sweep_start, deadline, fraction, None if absolute else window_end)
+            if time.perf_counter() >= until:
+                # 绝对时限下，已经过去的阶段跳过，后面的改约仍用预实验那一段连续时间。
+                hit_end = not absolute
+                continue
+            best_move = None
+            flight = _phase_path_deadline(until, window_end)
+            spilled = False
+            for move_kind, trial, move_note in _iter_local_repairs(
+                current_plan, current_result, world, events, t_now, speed, until,
+                kinds=(kind_name,), path_deadline=flight,
+            ):
+                now = time.perf_counter()
+                if now >= flight or (spilled and now >= until):
+                    hit_end = True
+                    break
+                if now >= until:
+                    spilled = True
+                status, scored = _score_local(
+                    trial, world, speed, until, deadline, seen, base_launch, t_now,
+                    origin_plan, origin_result, sweep_end=window_end,
+                )
+                if status == "hard":
+                    hard = True
+                    break
+                if status == "phase":
+                    hit_end = True
+                    break
+                if status != "ok" or scored is None:
+                    if spilled:
+                        hit_end = True
+                        break
+                    continue
+                key = _rank(scored, trial, t_now)
+                if best_move is None or key < best_move[0]:
+                    best_move = (key, trial, scored, move_kind, move_note)
+                if spilled:
+                    hit_end = True
+                    break
+            if best_move is not None and best_move[0] < current_key:
+                current_key, current_plan, current_result, current_kind, move_note = best_move
+                current_note = _append_note(current_note, move_note)
+                improved = True
+        if absolute or hard or time.perf_counter() >= deadline - 0.005:
+            break
+        if improved:
+            continue
+        # 这一拍被时限截断且时间确实往前走了，才进入下一拍。瞬时空转则停，避免死循环。
+        if hit_end and time.perf_counter() > sweep_start + 1e-4:
+            continue
+        break
+    if current_kind not in _LOCAL_KINDS and _is_good(current_result, t_now) and current_plan is not origin_plan:
+        current_kind = _operator_kind_from_note(current_note)
+    return Instruction(
+        current_kind,
+        "本文在线方法-第一层",
+        current_plan,
+        current_result,
+        time.perf_counter() - started,
+        current_note,
+    )
+
+
+def layer1(
+    plan: Plan,
+    world: World,
+    events: tuple[SpeedEvent, ...],
+    t_now: float,
+    budget_s: float,
+    deadline: float | None = None,
+    compose: bool = True,
+    known_base: SimResult | None = None,
+) -> Instruction:
+    """局部修复，不是完整重搜。
 
     用户选定规则：整班重算后仍可行，且尚未完成的接机窗口、电量都够，就保持原计划；
     只有接机窗口不够、电量不够或整班不可行时才修复。偏紧但余量为正不提前修。
+    第一遍仍从原计划分别尝试五类动作，并用分阶段时限保护后面的动作。
+    `compose` 为真时，若终检时限前还有时间，再把已找到的修复当作现任方案继续组合。
     """
     started = time.perf_counter()
     layer_deadline = started + budget_s
@@ -152,170 +735,115 @@ def layer1(plan: Plan, world: World, events: tuple[SpeedEvent, ...], t_now: floa
         layer_deadline = min(layer_deadline, deadline)
     deadline = layer_deadline
     speed = SpeedModel(world.params, events, t_now)
-    base = simulate(plan, world, speed, deadline=deadline)
-    base_status = assess_safety(base, t_now)
-    if not base_status.needs_repair:
-        return Instruction("maintain", "本文在线方法-第一层", plan, base, time.perf_counter() - started, "重算后仍可行，接机窗口和电量都够")
-    future_stops = {
-        (tr.truck_id, tr.stop_index)
-        for tr in base.traces
-        if tr.kind == "customer" and tr.stop_index is not None and tr.departure_s + 1e-6 >= t_now
-    }
-    future_launches = {(item["truck_id"], tuple(item["customers"])) for item in base.launches if item["t_sep"] + 1e-6 >= t_now}
-    base_launch = {
-        (item["truck_id"], tuple(item["customers"])): (item["arc"], item["mileage"])
-        for item in base.launches
-    }
-    candidates: list[Instruction] = []
-
-    def consider(kind: str, trial: Plan, note: str) -> None:
-        if time.perf_counter() > phase["end"]:
-            return
+    if known_base is not None:
+        base = known_base
+    else:
         try:
-            scored = simulate(trial, world, speed, deadline=phase["end"])
+            base = simulate(plan, world, speed, deadline=deadline)
         except DeadlineExceeded:
-            return
-        if _rewrote_past_launch(scored, base_launch, t_now):
-            return
-        candidates.append(Instruction(kind, "本文在线方法-第一层", trial, scored, time.perf_counter() - started, note))
-
-    # 每一类局部修复最多用掉第一层时间的一部分，避免前一类（如逐站等待）把时间用光，
-    # 后面的重选放飞、换路、改接机点来不及试。最后一类可以用到第一层结束。
-    phase = {"end": deadline}
-
-    def set_phase(fraction: float | None) -> None:
-        if fraction is None:
-            phase["end"] = deadline
-        else:
-            phase["end"] = min(deadline, started + max(0.0, deadline - started) * fraction)
-
-    def timed_out() -> bool:
-        return time.perf_counter() > phase["end"]
-
-    # 1. 本站等待：只作用于尚未离开的停靠。
-    set_phase(0.3)
-    trace_of = {
-        (tr.truck_id, tr.stop_index): tr
-        for tr in base.traces
-        if tr.kind == "customer" and tr.stop_index is not None
-    }
-
-    def _wait_priority(key: tuple) -> tuple:
-        tr = trace_of.get(key)
-        bad = 1
-        if tr is not None:
-            if any(float(w["U"]) - float(w["r"]) < -1e-6 for w in tr.window):
-                bad = 0
-            elif tr.energy_margin_kwh is not None and tr.energy_margin_kwh < -1e-9:
-                bad = 0
-        return (bad, tr.arrival_s if tr is not None else float("inf"))
-
-    # 先试出问题的接机停靠，再按到达先后试其余尚未离开的停靠，不截断前几个。
-    wait_stops = sorted(future_stops, key=_wait_priority)
-    for truck_id, stop_index in wait_stops:
-        for extra in (30.0, 60.0, min(120.0, world.params.extra_dwell_s)):
-            if timed_out():
+            return Instruction("layer1_failed", "本文在线方法-第一层", plan, None, time.perf_counter() - started, "已到在线时限")
+    if not assess_safety(base, t_now).needs_repair:
+        return Instruction("maintain", "本文在线方法-第一层", plan, base, time.perf_counter() - started, "重算后仍可行，接机窗口和电量都够")
+    seen: set = {_plan_signature(plan)}
+    base_launch = _launch_map(base)
+    best_feas = None
+    best_any = None
+    hard = False
+    # 只走一拍。更长的预算由调用方用剩余时间重复组合，避免 5 秒把等待拉成 1.35 秒、
+    # 从而赶不上 3 秒已经在后面动作里找到的修复。
+    window_end = min(deadline, started + _fixed_period(world.params))
+    try:
+        for kind_name, fraction in _PHASES:
+            if hard:
                 break
-            trial = deepcopy(plan)
-            target = _truck(trial, truck_id)
-            target.waits[stop_index] = target.waits.get(stop_index, 0.0) + extra
-            consider("wait", trial, "本站等待")
-
-    # 2. 未放飞航次：在尚未驶过的弧上重选连续放飞里程。
-    set_phase(0.55)
-    for truck in plan.trucks:
-        for sortie in truck.sorties:
-            if (truck.truck_id, tuple(sortie.customers)) not in future_launches and base.launches:
+            until = _phase_deadline(started, deadline, fraction, window_end)
+            if time.perf_counter() > until:
                 continue
-            for arc_id, mileage in _launch_options(world, truck, sortie, speed):
-                if timed_out():
+            flight = _phase_path_deadline(until, window_end)
+            spilled = False
+            for move_kind, trial, note in _iter_local_repairs(
+                plan, base, world, events, t_now, speed, until, kinds=(kind_name,),
+                path_deadline=flight,
+            ):
+                now = time.perf_counter()
+                if now >= flight or (spilled and now >= until):
                     break
-                trial = deepcopy(plan)
-                edited = _sortie(trial, truck.truck_id, sortie)
-                if edited is None:
-                    continue
-                edited.launch_arc = arc_id
-                edited.launch_mileage = mileage
-                consider("relaunch", trial, "重选连续放飞里程")
-
-    # 3. 改尚未执行路段的路径：避开已可见事件所在的弧，下一客户不变；禁弧写进计划以便后续保留。
-    set_phase(0.7)
-    hot = _active_event_arcs(events, t_now)
-    if hot:
-        for truck in plan.trucks:
-            started_legs = _legs_started(base, truck.truck_id, t_now)
-            for leg in range(len(truck.stops) + 1):
-                if leg in started_legs or timed_out():
-                    continue
-                trial = deepcopy(plan)
-                target = _truck(trial, truck.truck_id)
-                stored = dict(getattr(target, "leg_bans", None) or {})
-                stored[leg] = tuple(sorted(set(stored.get(leg, ())) | set(hot)))
-                target.leg_bans = stored
-                consider("reroute", trial, "改尚未执行路段的路径")
-
-    # 4. 改接机点：所属卡车尚未真正进库时，可改约到已访问或未访问的客户点，必要时插入折返停靠。
-    set_phase(0.95)
-    from .construct import _rebind_sorties
-
-    for truck in plan.trucks:
-        if truck_entered_depot(base, truck.truck_id, t_now):
-            continue
-        open_index = first_open_stop_index(truck, base, t_now)
-        for sortie in list(truck.sorties):
-            if recovery_already_done(base, truck, sortie, t_now):
-                continue
-            launched = not (
-                (truck.truck_id, tuple(sortie.customers)) in future_launches or not base.launches
-            )
-            min_index = open_index if launched or open_index > sortie.launch_leg else sortie.launch_leg
-            targets = iter_recovery_targets(truck, world, min_index=min_index, allow_insert=True)
-            for target in targets:
-                if timed_out():
-                    break
-                if target.kind == "existing" and target.index == sortie.recovery_index:
-                    continue
-                trial = apply_recovery(
-                    plan,
-                    truck.truck_id,
-                    sortie,
-                    target,
-                    world,
-                    _rebind_sorties,
-                    speed,
-                    deadline,
-                    keep_launch=launched,
+                if now >= until:
+                    spilled = True
+                status, scored = _score_local(
+                    trial, world, speed, until, deadline, seen, base_launch, t_now,
+                    sweep_end=window_end,
                 )
-                if trial is None:
+                if status == "hard":
+                    hard = True
+                    break
+                if status == "phase":
+                    break
+                if status != "ok" or scored is None:
+                    if spilled:
+                        break
                     continue
-                consider("move_recovery", trial, "改约接机点")
-
-    # 5. 调整同车两机的回收顺序。
-    set_phase(None)
-    for truck in plan.trucks:
-        for index, stop in enumerate(truck.stops):
-            slots = [s.drone_slot for s in truck.sorties if s.recovery_index == index]
-            if len(slots) < 2 or timed_out():
-                continue
-            trial = deepcopy(plan)
-            target_stop = _truck(trial, truck.truck_id).stops[index]
-            target_stop._recovery_order = list(reversed(slots))  # type: ignore[attr-defined]
-            consider("reorder", trial, "调整同车两机回收顺序")
-
-    feasible = [c for c in candidates if c.result is not None and c.result.feasible]
-    good = [c for c in feasible if not assess_safety(c.result, t_now).needs_repair]
-    if good:
-        best = min(good, key=lambda c: _rank(c.result, c.plan))
-        best.elapsed_s = time.perf_counter() - started
-        return best
-    # 没有让窗口、电量都够的方案：把最好的可行修复交给上层，由上层决定是否进束搜索或保底。
-    if feasible:
-        best = min(feasible, key=lambda c: _rank(c.result, c.plan))
-        return Instruction(
-            "layer1_failed", "本文在线方法-第一层", best.plan, best.result, time.perf_counter() - started,
-            "第一层只有仍不够的可行修复：" + best.note,
-        )
-    return Instruction("layer1_failed", "本文在线方法-第一层", plan, base, time.perf_counter() - started, "第一层没有找到可行修复")
+                key = _rank(scored, trial, t_now)
+                if best_any is None or key < best_any[0]:
+                    best_any = (key, trial, scored, move_kind, note)
+                if scored.feasible and (best_feas is None or key < best_feas[0]):
+                    best_feas = (key, trial, scored, move_kind, note)
+                if spilled:
+                    break
+    except DeadlineExceeded:
+        hard = True
+    instr = _layer_instruction(best_feas, plan, base, started, t_now)
+    if best_feas is not None:
+        seed = best_feas
+    elif best_any is not None and best_any[0] < _rank(base, plan, t_now):
+        seed = best_any
+    else:
+        seed = None
+    instr._seen = seen  # type: ignore[attr-defined]
+    instr._seed_plan = seed[1] if seed is not None else plan  # type: ignore[attr-defined]
+    instr._seed_result = seed[2] if seed is not None else base  # type: ignore[attr-defined]
+    instr._seed_kind = seed[3] if seed is not None else instr.kind  # type: ignore[attr-defined]
+    instr._seed_note = seed[4] if seed is not None else instr.note  # type: ignore[attr-defined]
+    if (
+        not compose
+        or hard
+        or instr.kind == "maintain"
+        or instr.result is None
+        or time.perf_counter() >= deadline - 0.005
+    ):
+        return instr
+    improved = _improve_incumbent(
+        instr._seed_plan,  # type: ignore[attr-defined]
+        instr._seed_result,  # type: ignore[attr-defined]
+        instr._seed_kind,  # type: ignore[attr-defined]
+        instr._seed_note,  # type: ignore[attr-defined]
+        world,
+        events,
+        t_now,
+        deadline,
+        seen=seen,
+        origin_plan=plan,
+        origin_result=base,
+        started=started,
+    )
+    improved._seen = seen  # type: ignore[attr-defined]
+    if improved.result is None or not improved.result.feasible:
+        return instr
+    if best_feas is not None and not (_rank(improved.result, improved.plan, t_now) < best_feas[0]):
+        return instr
+    improved_note = improved.note or ""
+    if _is_good(improved.result, t_now) and improved.plan is not plan:
+        if improved.kind not in _LOCAL_KINDS:
+            improved.kind = _operator_kind_from_note(improved_note)
+        return improved
+    return Instruction(
+        "layer1_failed",
+        "本文在线方法-第一层",
+        improved.plan,
+        improved.result,
+        time.perf_counter() - started,
+        "第一层只有仍不够的可行修复：" + improved_note,
+    )
 
 
 def _legs_started(result: SimResult, truck_id: int, t_now: float) -> set[int]:
@@ -324,6 +852,15 @@ def _legs_started(result: SimResult, truck_id: int, t_now: float) -> set[int]:
         if tv.truck_id == truck_id and tv.t_enter_s < t_now - 1e-6:
             started.add(tv.leg)
     return started
+
+
+def _beam_partial_key(scored: SimResult, trial: Plan) -> tuple:
+    """束内排序：费用优先，费用相同时留下更多空运客户。可行性留给完整解的 `_rank`。"""
+    return (round(scored.cost, 6), -drone_customer_count(trial))
+
+
+def _customer_is_aerial(truck: TruckRoute, cid: int) -> bool:
+    return any(cid in sortie.customers for sortie in truck.sorties)
 
 
 def beam_search(
@@ -336,7 +873,12 @@ def beam_search(
     affected_ids: list[int] | None = None,
     deadline: float | None = None,
 ) -> Instruction:
-    """按层扩展，每层只保留最好的 K 个部分解。只改受影响车辆尚未执行的剩余任务。"""
+    """按层扩展，每层只保留最好的 K 个部分解。只改受影响车辆尚未执行的剩余任务。
+
+    从传入的现任方案起步，完整候选按 `_rank` 保留最好，不在第一条可行处停下。
+    正在驶往的下一地面客户仍只保留地面前往；已经合法空运的客户不会为了先找到
+    一个可行解就被改成地面。到时返回至今最好的方案。
+    """
     started = time.perf_counter()
     wall = started + budget_s if deadline is None else min(deadline, started + budget_s)
     speed = SpeedModel(world.params, events, t_now)
@@ -344,56 +886,59 @@ def beam_search(
         base = simulate(plan, world, speed, deadline=wall)
     except DeadlineExceeded:
         return Instruction("infeasible", "本文在线方法-束搜索", plan, None, time.perf_counter() - started, "时限")
-    base_launch = {
-        (item["truck_id"], tuple(item["customers"])): (item["arc"], item["mileage"])
-        for item in base.launches
-    }
+    base_launch = _launch_map(base)
     ids = list(affected_ids) if affected_ids else infer_affected(base, world)[0]
     if not ids:
         return Instruction("infeasible", "本文在线方法-束搜索", plan, base, time.perf_counter() - started, "没有受影响车辆")
+    best_plan = plan
+    best_result = base
+    best_key = _rank(base, plan, t_now)
     current = plan
     current_result = base
-    for truck_id in ids:
-        check_deadline(wall)
-        truck = _truck(current, truck_id)
-        fixed, pending, kept_sorties = _split_remaining(truck, current_result, t_now)
-        limit = min(4, len(pending))
-        beam: list[tuple[float, list[tuple]]] = [(current_result.cost, [])]
-        found = None
-        for depth in range(limit):
+    try:
+        for truck_id in ids:
             check_deadline(wall)
-            cand: list[tuple[float, list[tuple]]] = []
-            for cost, choices in beam:
-                cid = pending[depth]
-                options = [("ground", cid)] if depth == 0 and t_now > 0 else _choices(world, cid)
-                for choice in options:
-                    trial_choices = choices + [choice]
-                    trial = _materialize(current, world, truck_id, fixed, pending, trial_choices, kept_sorties)
-                    scored = simulate(trial, world, speed, deadline=wall)
-                    if _rewrote_past_launch(scored, base_launch, t_now):
-                        continue
-                    if depth == limit - 1 and scored.feasible:
-                        found = (trial, scored)
-                        break
-                    cand.append((scored.cost, trial_choices))
-                if found:
-                    break
-            if found:
-                break
-            cand.sort(key=lambda item: item[0])
-            beam = cand[:k]
-        if found is None:
-            for _, choices in beam:
+            truck_plan = current
+            truck_result = current_result
+            truck_key = _rank(current_result, current, t_now)
+            truck = _truck(current, truck_id)
+            fixed, pending, kept_sorties = _split_remaining(truck, current_result, t_now)
+            limit = min(4, len(pending))
+            beam: list[tuple[tuple, list[tuple]]] = [(_beam_partial_key(current_result, current), [])]
+            for depth in range(limit):
                 check_deadline(wall)
-                trial = _materialize(current, world, truck_id, fixed, pending, choices, kept_sorties)
-                scored = simulate(trial, world, speed, deadline=wall)
-                if scored.feasible and not _rewrote_past_launch(scored, base_launch, t_now):
-                    found = (trial, scored)
+                cand: list[tuple[tuple, list[tuple]]] = []
+                for _, choices in beam:
+                    cid = pending[depth]
+                    # 卡车正在驶往的下一地面客户先不改成空运。空运客户保留无人机选项，
+                    # 只有完整解的 `_rank` 判定地面服务确实更好（或否则不可行）时才改。
+                    if depth == 0 and t_now > 0 and not _customer_is_aerial(truck, cid):
+                        options = [("ground", cid)]
+                    else:
+                        options = list(_choices(world, cid))
+                    for choice in options:
+                        check_deadline(wall)
+                        trial_choices = choices + [choice]
+                        trial = _materialize(current, world, truck_id, fixed, pending, trial_choices, kept_sorties)
+                        scored = simulate(trial, world, speed, deadline=wall)
+                        if _rewrote_past_launch(scored, base_launch, t_now):
+                            continue
+                        if depth == limit - 1 and scored.feasible:
+                            key = _rank(scored, trial, t_now)
+                            if key < truck_key:
+                                truck_plan, truck_result, truck_key = trial, scored, key
+                            if key < best_key:
+                                best_plan, best_result, best_key = trial, scored, key
+                        cand.append((_beam_partial_key(scored, trial), trial_choices))
+                if not cand:
                     break
-        if found is not None:
-            current, current_result = found
-    if current_result is not None and current_result.feasible and current is not plan:
-        return Instruction("beam", "本文在线方法-束搜索", current, current_result, time.perf_counter() - started, f"K={k}")
+                cand.sort(key=lambda item: item[0])
+                beam = cand[:k]
+            current, current_result = truck_plan, truck_result
+    except DeadlineExceeded:
+        pass
+    if best_result is not None and best_result.feasible and best_plan is not plan and _rank(best_result, best_plan, t_now) < _rank(base, plan, t_now):
+        return Instruction("beam", "本文在线方法-束搜索", best_plan, best_result, time.perf_counter() - started, f"K={k}")
     return Instruction("infeasible", "本文在线方法-束搜索", plan, base, time.perf_counter() - started)
 
 

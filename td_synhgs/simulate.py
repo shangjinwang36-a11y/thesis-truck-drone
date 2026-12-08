@@ -6,9 +6,10 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass, field
 
-from .deadline import check_deadline
+from .deadline import DeadlineExceeded, _wall, active_limit, check_deadline, pop_cap, push_cap
 from .network import launch_legal
 from .physics import (
     congestion_epsilon,
@@ -77,6 +78,25 @@ def simulate(
     deadline: float | None = None,
 ) -> SimResult:
     check_deadline(deadline)
+    # 本文方法武装墙钟时，整段仿真（含叉口时刻和弧上重算）都停在本次时限。
+    # 未武装时不压上限，快速 ALNS 与仅原站等待的仿真路径不变。
+    armed = _wall is not None and deadline is not None
+    previous = push_cap(deadline) if armed else None
+    try:
+        return _simulate_checked(plan, world, speed, extra_dwell_s, leg_bans, deadline)
+    finally:
+        if armed:
+            pop_cap(previous)
+
+
+def _simulate_checked(
+    plan: Plan,
+    world: World,
+    speed: SpeedModel,
+    extra_dwell_s: float | None,
+    leg_bans: dict[tuple[int, int], frozenset[int]] | None,
+    deadline: float | None,
+) -> SimResult:
     extra = world.params.extra_dwell_s if extra_dwell_s is None else extra_dwell_s
     violations: list[str] = []
     seen: list[int] = []
@@ -507,7 +527,10 @@ def _weighted_piece(world, arc, t: float, distance: float, speed: SpeedModel):
     elapsed = 0.0
     weighted = 0.0
     tt = t
+    limit = active_limit()
     for _ in range(100000):
+        if limit is not None and time.perf_counter() >= limit:
+            raise DeadlineExceeded()
         change = speed.change_at(arc.road_class, tt, arc.ident)
         v = change.speed_mps
         if v <= 1e-12:

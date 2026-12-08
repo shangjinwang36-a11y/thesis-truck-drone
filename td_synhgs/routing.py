@@ -5,7 +5,7 @@ from __future__ import annotations
 import heapq
 from dataclasses import dataclass
 
-from .deadline import check_deadline
+from .deadline import _wall, check_deadline, pop_cap, push_cap
 from .network import Network
 from .physics import igp_travel_time
 from .speeds import SpeedModel
@@ -72,14 +72,22 @@ def shortest_path(
     banned = banned or frozenset()
     knowledge = None if speed.knowledge_time is None else round(speed.knowledge_time, 3)
     key = (id(net), start, goal, int(math_floor(depart_s)), knowledge, banned, _events_signature(speed.events), _network_token(net))
-    cached = _CACHE.get(key)
-    if cached is not None:
-        travel = _time_along(net, cached.arcs, depart_s, speed)
-        return PathResult(cached.nodes, cached.arcs, travel, cached.distance_m)
-    found = _dijkstra(net, start, goal, depart_s, speed, banned, deadline)
-    if found.ok:
-        _store(key, found)
-    return found
+    # 本文方法武装墙钟时，把本次查询的阶段上限压进去，缓存重算和最短路内部的 IGP 都会停。
+    # 未武装时不压，快速 ALNS 和仅原站等待仍只走原来的显式时限。
+    pushed = _wall is not None
+    previous = push_cap(deadline if deadline is not None else _wall) if pushed else None
+    try:
+        cached = _CACHE.get(key)
+        if cached is not None:
+            travel = _time_along(net, cached.arcs, depart_s, speed)
+            return PathResult(cached.nodes, cached.arcs, travel, cached.distance_m)
+        found = _dijkstra(net, start, goal, depart_s, speed, banned, deadline)
+        if found.ok:
+            _store(key, found)
+        return found
+    finally:
+        if pushed:
+            pop_cap(previous)
 
 
 def math_floor(value: float) -> int:
@@ -105,7 +113,8 @@ def _dijkstra(net, start, goal, depart_s, speed, banned, deadline: float | None 
     heapq.heappush(heap, (depart_s, counter, start, -1))
     goal_state = None
     while heap:
-        if counter & 31 == 0:
+        # 墙钟未武装时仍每 32 次成功松弛查一次，与原来相同。武装后每次出堆都查，避免阶段时限被一整段松弛拖过。
+        if _wall is not None or counter & 31 == 0:
             check_deadline(deadline)
         t, _, node, prev = heapq.heappop(heap)
         if t > best.get((node, prev), float("inf")) + 1e-9:
@@ -134,11 +143,16 @@ def _dijkstra(net, start, goal, depart_s, speed, banned, deadline: float | None 
     arcs_rev = []
     nodes_rev = [goal]
     state = goal_state
-    while state in parent:
+    # 父指针若成环，按状态数封顶，避免重建路径时停不下来。正常最短路的父链短于状态数，不受影响。
+    guard = len(parent) + 1
+    while state in parent and guard:
+        guard -= 1
         node, prev, arc_id = parent[state]
         arcs_rev.append(arc_id)
         nodes_rev.append(node)
         state = (node, prev)
+    if state in parent:
+        return PathResult((start,), (), float("inf"), float("inf"))
     arcs = tuple(reversed(arcs_rev))
     nodes = tuple(reversed(nodes_rev))
     distance = sum(net.arcs[a].length_m for a in arcs)
