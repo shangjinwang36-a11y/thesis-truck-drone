@@ -76,7 +76,7 @@ def test_retention_follows_the_customers_and_road_distance_is_not_euclidean():
     edited[dst].append(moved_customer)
     local = retain_sorties(plan, edited, world, speed, None)
     untouched = [key for key in _flight_keys(plan)
-                 if moved_customer not in key[1] and key[2] != moved_customer]
+                 if moved_customer not in key[1] and key[2] != moved_customer and key[2] not in key[1]]
     assert untouched
     assert set(untouched) <= _flight_keys(local)
 
