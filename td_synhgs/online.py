@@ -4,8 +4,9 @@
 继续组合同一类合法局部动作，再从当前现任方案做限时束搜索。两条搜索都按
 当前时刻的 `_rank` 保留最好，不在第一条可行处停下，也不用更差的候选覆盖
 已经可行的方案；到时返回已有可行方案。分阶段时限按最短预算的搜索窗口
-取一拍，更长预算重复这一拍，而不是把前几类动作按总预算拉长；最短路和
-改约接机停在本阶段结束，调用期间另有墙钟，到时只结束当前动作。
+取一拍，更长预算重复这一拍，而不是把前几类动作按总预算拉长；已经开始的
+最短路或仿真可以越过本阶段截止 0.10 秒，上限仍是调用期间的墙钟。束搜索
+没有接上时，留给它的最后一拍交回局部搜索，不在还有预算时写成没有可行修复。
 快速 ALNS 和仅原站等待是对照，不是本文方法。终检计入在线预算。
 """
 
@@ -16,7 +17,7 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 
-from .deadline import DeadlineExceeded, arm_wall, check_deadline, disarm_wall, pop_cap, push_cap
+from .deadline import DeadlineExceeded, active_limit, arm_wall, check_deadline, disarm_wall
 from .plan import Plan, Sortie, Stop, TruckRoute, World
 from .recovery import (
     apply_recovery,
@@ -125,71 +126,77 @@ def paper_policy(
             search_deadline = wall - reserve_s
             period = _fixed_period(params)
             span = search_deadline - started
-            # 搜索窗口放得下两拍时，留出最后一拍给束搜索。短预算仍把余量交给束搜索。
+            # 搜索窗口放得下两拍时，先留出最后一拍给束搜索。束搜索没用完时再把剩余时间还给局部搜索。
             local_cutoff = search_deadline - period if span > period + 0.02 else search_deadline
-            previous_cap = push_cap(search_deadline)
-            try:
-                layer = layer1(
-                    plan, world, events, t_now, max(0.05, budget_s - reserve_s),
-                    deadline=search_deadline, compose=False,
+            layer = layer1(
+                plan, world, events, t_now, max(0.05, budget_s - reserve_s),
+                deadline=search_deadline, compose=False,
+            )
+            if layer.result is not None and layer.result.feasible:
+                remember(layer)
+            # 束搜索从接受规则下最好的可行方案出发。第一层或组合改进若没被接受，不能把出发点换走。
+            incumbent_plan = best.plan if best is not None else plan
+            seen = getattr(layer, "_seen", None)
+
+            def compose(seed_plan: Plan, seed_result: SimResult | None, seed_kind: str, seed_note: str, deadline: float) -> None:
+                nonlocal incumbent_plan, seen
+                if seed_result is None or time.perf_counter() >= deadline - 0.005:
+                    return
+                improved = _improve_incumbent(
+                    seed_plan,
+                    seed_result,
+                    seed_kind,
+                    seed_note,
+                    world,
+                    events,
+                    t_now,
+                    deadline,
+                    seen=seen,
+                    origin_plan=plan,
+                    origin_result=base,
+                    started=started,
                 )
-                if layer.result is not None and layer.result.feasible:
-                    remember(layer)
-                # 束搜索从接受规则下最好的可行方案出发。第一层或组合改进若没被接受，不能把出发点换走。
-                incumbent_plan = best.plan if best is not None else plan
-                seen = getattr(layer, "_seen", None)
+                seen = getattr(improved, "_seen", seen)
+                if improved.result is None or not improved.result.feasible:
+                    return
+                remember(improved)
+                if best is improved:
+                    incumbent_plan = improved.plan
 
-                def compose(seed_plan: Plan, seed_result: SimResult | None, seed_kind: str, seed_note: str, deadline: float) -> None:
-                    nonlocal incumbent_plan, seen
-                    if seed_result is None or time.perf_counter() >= deadline - 0.005:
-                        return
-                    improved = _improve_incumbent(
-                        seed_plan,
-                        seed_result,
-                        seed_kind,
-                        seed_note,
-                        world,
-                        events,
-                        t_now,
-                        deadline,
-                        seen=seen,
-                        origin_plan=plan,
-                        origin_result=base,
-                        started=started,
-                    )
-                    seen = getattr(improved, "_seen", seen)
-                    if improved.result is None or not improved.result.feasible:
-                        return
-                    remember(improved)
-                    if best is improved:
-                        incumbent_plan = improved.plan
+            def seed_of(layer_instr: Instruction) -> tuple[Plan, SimResult | None, str, str]:
+                return (
+                    getattr(layer_instr, "_seed_plan", layer_instr.plan),
+                    getattr(layer_instr, "_seed_result", layer_instr.result if layer_instr.result is not None else base),
+                    getattr(layer_instr, "_seed_kind", layer_instr.kind),
+                    getattr(layer_instr, "_seed_note", layer_instr.note),
+                )
 
-                # 还没有可行修复时也继续局部搜索：更长预算要先做完较短预算已经走到的动作。
-                if time.perf_counter() < local_cutoff - 0.005:
-                    compose(
-                        getattr(layer, "_seed_plan", layer.plan),
-                        getattr(layer, "_seed_result", layer.result if layer.result is not None else base),
-                        getattr(layer, "_seed_kind", layer.kind),
-                        getattr(layer, "_seed_note", layer.note),
-                        local_cutoff,
-                    )
-                remaining = search_deadline - time.perf_counter()
-                ids = affected_ids
-                crit = critical_stops
-                if ids is None:
-                    ids, crit = infer_affected(base, world, reasons, previous_etas)
-                if remaining > 0.01 and _command_still_open(base, t_now, crit, ids):
-                    beamed = beam_search(
-                        incumbent_plan, world, events, t_now, remaining, beam_k or params.beam_k,
-                        affected_ids=ids, deadline=search_deadline,
-                    )
-                    if beamed.kind == "beam" and beamed.result is not None and beamed.result.feasible:
-                        remember(beamed)
-                        if best is beamed and time.perf_counter() < search_deadline - 0.005:
-                            incumbent_plan = beamed.plan
-                            compose(beamed.plan, beamed.result, "beam", beamed.note, search_deadline)
-            finally:
-                pop_cap(previous_cap)
+            # 还没有可行修复时也继续局部搜索：更长预算要先做完较短预算已经走到的动作。
+            if time.perf_counter() < local_cutoff - 0.005:
+                compose(*seed_of(layer), local_cutoff)
+            remaining = search_deadline - time.perf_counter()
+            ids = affected_ids
+            crit = critical_stops
+            if ids is None:
+                ids, crit = infer_affected(base, world, reasons, previous_etas)
+            beamed: Instruction | None = None
+            if remaining > 0.01 and _command_still_open(base, t_now, crit, ids):
+                beamed = beam_search(
+                    incumbent_plan, world, events, t_now, remaining, beam_k or params.beam_k,
+                    affected_ids=ids, deadline=search_deadline,
+                )
+                if beamed.kind == "beam" and beamed.result is not None and beamed.result.feasible:
+                    remember(beamed)
+                    if best is beamed and time.perf_counter() < search_deadline - 0.005:
+                        incumbent_plan = beamed.plan
+                        compose(beamed.plan, beamed.result, "beam", beamed.note, search_deadline)
+            # 留给束搜索的最后一拍如果没有产生可行解，不能把这段预算空掉再报「没有可行修复」。
+            # 已经有可行解时不再重开一轮，避免把已经接受的修复换掉。
+            if (
+                (best is None or best.result is None or not best.result.feasible)
+                and time.perf_counter() < search_deadline - 0.02
+            ):
+                compose(*seed_of(layer), search_deadline)
             if best is None or best.result is None or not best.result.feasible:
                 note = "已到在线时限" if time.perf_counter() >= search_deadline - 1e-9 else "没有可行修复"
                 return Instruction("infeasible", "本文在线方法", plan, base, time.perf_counter() - started, note)
@@ -244,6 +251,24 @@ def _fixed_period(params) -> float:
     ladder = [float(item) for item in params.budgets_s if float(item) > 0.0]
     base = min(ladder) if ladder else 1.0
     return max(0.05, base * (1.0 - reserve))
+
+
+# 已经开始的一次评分可以越过本阶段截止这么多，用来吸收同一输入的耗时抖动。
+# 固定 0.10 秒，不随总预算放大，所以 5 秒的第一拍仍和 1 秒对齐。
+_INFLIGHT_GRACE_S = 0.10
+
+
+def _inflight_deadline(until: float, search_deadline: float) -> float:
+    """阶段截止只拦下一次候选。这一次已经开始的最短路或仿真可以再用一小段。
+
+    上限是硬墙钟（没有武装时就是本次搜索截止）。前面的动作因此最多多占 0.10 秒，
+    不会把后面的改约整段挤掉；贴着 1 秒预算结束的那一次则能用上终检预留。
+    """
+    wall = active_limit()
+    ceiling = search_deadline
+    if wall is not None and wall > ceiling:
+        ceiling = wall
+    return min(ceiling, until + _INFLIGHT_GRACE_S)
 
 
 def _phase_deadline(
@@ -497,7 +522,9 @@ def _score_local(
         return "skip", None
     seen.add(signature)
     try:
-        scored = simulate(trial, world, speed, deadline=min(until, deadline))
+        # 阶段截止已经在调用方拦住了下一次候选。这次评分用稍晚的上限，
+        # 避免同一修复差几毫秒就从可行变成「已到在线时限」。
+        scored = simulate(trial, world, speed, deadline=_inflight_deadline(until, deadline))
     except DeadlineExceeded:
         if time.perf_counter() >= deadline - 1e-9:
             return "hard", None
@@ -566,7 +593,7 @@ def _improve_incumbent(
             best_move = None
             for move_kind, trial, move_note in _iter_local_repairs(
                 current_plan, current_result, world, events, t_now, speed, until,
-                kinds=(kind_name,), path_deadline=until,
+                kinds=(kind_name,), path_deadline=_inflight_deadline(until, deadline),
             ):
                 if time.perf_counter() >= until:
                     hit_end = True
@@ -653,7 +680,8 @@ def layer1(
             if time.perf_counter() > until:
                 continue
             for move_kind, trial, note in _iter_local_repairs(
-                plan, base, world, events, t_now, speed, until, kinds=(kind_name,), path_deadline=until,
+                plan, base, world, events, t_now, speed, until, kinds=(kind_name,),
+                path_deadline=_inflight_deadline(until, deadline),
             ):
                 if time.perf_counter() > until:
                     break

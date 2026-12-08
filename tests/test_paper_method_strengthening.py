@@ -571,3 +571,133 @@ def test_armed_wall_stops_a_stalling_travel_time():
         assert calls["n"] < 100_000
     finally:
         disarm_wall(previous)
+
+
+def test_repeated_one_second_calls_keep_the_same_feasible_repair(monkeypatch):
+    """同一输入连叫多次，1 秒不能一会儿可行、一会儿「已到在线时限」。
+
+    已经开始的那次评分要越过阶段截止一小段，差几毫秒仍交回同一个修复。
+    """
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    repaired = _window_plan()
+    repaired.trucks[0].waits[0] = 30.0
+    repaired._tag = "repaired"
+    bad = _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+    good = _ranked_result(True, 523.4775, [{"U": 80.0, "r": 20.0, "sigma": 30.0}])
+
+    def fake_iter(plan, source, world, events, t_now, speed, until, kinds=None, path_deadline=None):
+        del source, world, events, t_now, speed, path_deadline
+        allowed = set(kinds) if kinds is not None else set()
+        if allowed == {"move_recovery"} and getattr(plan, "_tag", "") == "origin":
+            phase_ends.append(until)
+            yield ("move_recovery", repaired, "改约接机点")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args
+        if getattr(plan, "_tag", "") == "repaired":
+            score_deadlines.append(kwargs.get("deadline"))
+            return good
+        return bad
+
+    def fake_beam(*args, **kwargs):
+        del args, kwargs
+        return Instruction("infeasible", "本文在线方法-束搜索", origin, None, 0.0, "没有更好的束搜索方案")
+
+    monkeypatch.setattr("td_synhgs.online._iter_local_repairs", fake_iter)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    first = None
+    for _ in range(8):
+        phase_ends = []
+        score_deadlines = []
+        instr = paper_policy(origin, world, (), 0.0, 1.0)
+        assert instr.result is not None and instr.result.feasible
+        assert instr.plan is repaired
+        assert instr.result.cost == pytest.approx(523.4775)
+        assert "已到在线时限" not in (instr.note or "")
+        assert "没有可行修复" not in (instr.note or "")
+        assert phase_ends and score_deadlines
+        assert score_deadlines[-1] >= phase_ends[-1] + 0.05
+        if first is None:
+            first = instr
+        assert instr.result.cost == pytest.approx(first.result.cost)
+
+
+def test_unfinished_search_is_not_reported_as_no_repair_while_budget_remains(monkeypatch):
+    """5 秒不能在大约 3.6 秒、还没有可行解时正常结束成「没有可行修复」。
+
+    最后一拍留给束搜索；束搜索没有接上时，剩余预算要继续交给局部搜索。
+    """
+    world = _world()
+    origin = _window_plan()
+    bad = _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+    deadlines = []
+
+    def fake_layer1(plan, *args, **kwargs):
+        del args, kwargs
+        instr = Instruction(
+            "layer1_failed", "本文在线方法-第一层", plan, bad, 0.01, "第一层没有找到可行修复",
+        )
+        instr._seed_plan = plan
+        instr._seed_result = bad
+        instr._seed_kind = "layer1_failed"
+        instr._seed_note = instr.note
+        instr._seen = set()
+        return instr
+
+    def fake_improve(plan, result, kind, note, world, events, t_now, deadline, **kwargs):
+        del plan, result, kind, note, world, events, t_now, kwargs
+        deadlines.append(deadline)
+        return Instruction("layer1_failed", "本文在线方法-第一层", origin, bad, 0.01, "未改进")
+
+    def fake_beam(*args, **kwargs):
+        del args, kwargs
+        return Instruction("infeasible", "本文在线方法-束搜索", origin, None, 0.0, "没有更好的束搜索方案")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return bad
+
+    monkeypatch.setattr("td_synhgs.online.layer1", fake_layer1)
+    monkeypatch.setattr("td_synhgs.online._improve_incumbent", fake_improve)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    started = time.perf_counter()
+    paper_policy(origin, world, (), 0.0, 5.0)
+    # 终检预留 10%，搜索截止约在 4.5 秒。停在束搜索预留（约 3.6 秒）时这个断言失败。
+    assert deadlines
+    assert max(deadlines) - started > 4.0
+
+
+def test_search_uses_the_beam_reserve_when_nothing_feasible_was_found(monkeypatch):
+    """局部动作一直有候选、束搜索又没接上时，不能在搜索截止前写成「没有可行修复」。"""
+    world = _world()
+    origin = _window_plan()
+    bad = _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+
+    def fake_iter(plan, source, world, events, t_now, speed, until, kinds=None, path_deadline=None):
+        del plan, source, world, events, t_now, speed, kinds, path_deadline
+        while time.perf_counter() < until:
+            yield ("wait", origin, "本站等待")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return bad
+
+    def fake_beam(*args, **kwargs):
+        del args, kwargs
+        return Instruction("infeasible", "本文在线方法-束搜索", origin, None, 0.0, "没有更好的束搜索方案")
+
+    monkeypatch.setattr("td_synhgs.online._iter_local_repairs", fake_iter)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    started = time.perf_counter()
+    instr = paper_policy(origin, world, (), 0.0, 2.0)
+    elapsed = time.perf_counter() - started
+    # 2 秒扣掉 10% 终检是 1.8 秒。若仍把最后一拍空给束搜索，大约 0.9 秒就返回。
+    assert elapsed >= 1.5
+    assert elapsed < 2.6
+    assert instr.note == "已到在线时限"
+    assert instr.result is None or not instr.result.feasible
