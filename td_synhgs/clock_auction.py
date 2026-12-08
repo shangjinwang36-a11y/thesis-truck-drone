@@ -22,10 +22,10 @@ from random import Random
 from time import perf_counter
 
 from .aerial_insert import improve_air_insertions
-from .construct import _bind_sortie_path, build_plan
+from .construct import _peel_at, build_plan
 from .deadline import DeadlineExceeded, check_deadline
 from .hgs import _deadline_stub, _empty_plan, _evaluate
-from .plan import Plan, Sortie, Stop, TruckRoute
+from .plan import Plan, Stop, TruckRoute
 from .rendezvous import igp_rendezvous_holds, open_contract_value, truck_seconds
 from .search_budget import SearchRecord, Stage, spend_search_budget
 from .shared_search import rebind_plan, road_meters
@@ -36,7 +36,7 @@ EPSILON = 0.01
 
 
 def bid_once(person, objects, value_of, prices, assignment, epsilon: float = EPSILON):
-    """一个人出价。返回新价格、新指派，以及这一手有没有把人派到席位上。"""
+    """一个人出价。现价已经不低于价值时，人留在卡车上，不抬价。"""
     profits = []
     for obj in objects:
         worth = value_of(person, obj)
@@ -50,6 +50,9 @@ def bid_once(person, objects, value_of, prices, assignment, epsilon: float = EPS
         return prices, assignment, False
     profits.sort(reverse=True)
     best_profit, best_obj = profits[0]
+    if best_profit <= 0.0:
+        assignment[person] = None
+        return prices, assignment, False
     second_profit = profits[1][0] if len(profits) > 1 else best_profit - epsilon
     prices[best_obj] = prices.get(best_obj, 0.0) + (best_profit - second_profit + epsilon)
     for other, owned in list(assignment.items()):
@@ -91,6 +94,24 @@ def _clocks(order, world, speed, meters):
     return found
 
 
+def _gap_meters(order, launch_after, recovery, meters) -> float:
+    if recovery not in order:
+        return float("inf")
+    begin = 0 if launch_after not in order else order.index(launch_after)
+    end = order.index(recovery)
+    if begin >= end:
+        return _road(meters, launch_after, recovery)
+    total = 0.0
+    prev = launch_after
+    for cid in order[begin + (0 if launch_after not in order else 1): end + 1]:
+        leg = _road(meters, prev, cid)
+        if leg >= float("inf"):
+            return float("inf")
+        total += leg
+        prev = cid
+    return total
+
+
 class ClockAuction:
     def __init__(self, world, seed, start=None, method_name=None):
         self.world = world
@@ -100,6 +121,8 @@ class ClockAuction:
         self.record = SearchRecord()
         self.current = None
         self.prices = {}
+        self.routes = []
+        self.held = {}
         self.rounds = 0
         self.awards = 0
         self.keep_sorties = True
@@ -134,14 +157,12 @@ class ClockAuction:
         interrupted = False
         with stage.observing():
             try:
-                routes = self._initial_routes(world, speed, stage.main_end)
+                self._initial_routes(world, speed, stage.main_end)
                 meters = road_meters(world, stage.main_end)
+                self._note(self._plan_from(self.routes, {}, world, speed, stage.main_end), world, speed, stage.main_end)
                 while perf_counter() < stage.main_end:
                     check_deadline(stage.main_end)
-                    routes, changed = self._auction(routes, world, speed, meters, stage.main_end)
-                    self.rounds += 1
-                    if not changed:
-                        routes = self._nudge(routes, world)
+                    self._auction(world, speed, meters, stage.main_end)
             except DeadlineExceeded:
                 interrupted = perf_counter() < stage.main_end
             if not main_only:
@@ -164,7 +185,6 @@ class ClockAuction:
             prepared = rebind_plan(self.start, world, speed, deadline)
         else:
             prepared = build_plan(world, self.method, self.rng, peel=False, deadline=deadline)
-        self.current = _evaluate(prepared, world, speed, self.method, deadline)
         routes = []
         seen = set()
         for truck in prepared.trucks:
@@ -184,120 +204,262 @@ class ClockAuction:
         for cid in world.customers:
             if cid not in seen:
                 routes[0].append(cid)
-        return routes[: world.n_trucks]
+        self.routes = routes[: world.n_trucks]
+        self.held = {}
 
-    def _auction(self, routes, world, speed, meters, deadline):
-        objects = []
-        owners = {}
-        for truck_id, order in enumerate(routes):
+    def _note(self, plan, world, speed, deadline):
+        if plan is None:
+            return False
+        ind = _evaluate(plan, world, speed, self.method, deadline)
+        self.joint_calls += 1
+        if ind.result.feasible and (self.current is None or ind.result.raw_cost < self.current.result.raw_cost):
+            self.current = ind
+            return True
+        return False
+
+    def _worth_table(self, world, speed, meters):
+        table = {}
+        meta = {}
+        for truck_id, order in enumerate(self.routes):
             clocks = _clocks(order, world, speed, meters)
+            meta[truck_id] = (order, clocks)
             for rec_at, recovery in enumerate(order):
                 if rec_at == 0:
                     continue
                 for slot in range(world.params.drones_per_truck):
                     obj = (truck_id, recovery, slot)
-                    objects.append(obj)
-                    owners[obj] = (order, rec_at, clocks)
+                    for person in order[:rec_at]:
+                        if world.mass(person) > world.params.drone_kg + 1e-9:
+                            table[(person, obj)] = None
+                            continue
+                        earlier = [cid for cid in order[: order.index(person)] ]
+                        launch_after = 0 if not earlier else earlier[-1]
+                        nxt = order[order.index(person) + 1]
+                        prev = launch_after
+                        detour = (
+                            _road(meters, prev, person)
+                            + _road(meters, person, nxt)
+                            - _road(meters, prev, nxt)
+                        )
+                        gap = _gap_meters(order, launch_after, recovery, meters)
+                        drone_m = _straight(world, launch_after, person) + _straight(world, person, recovery)
+                        when = clocks.get(launch_after, 0.0)
+                        if not igp_rendezvous_holds(gap, drone_m, when, speed, world.params, 1):
+                            table[(person, obj)] = None
+                            continue
+                        worth = open_contract_value(
+                            detour, gap, drone_m, when, speed, world.params, world.mass(person),
+                        )
+                        table[(person, obj)] = None if worth is None or worth <= 0.0 else worth
+        return table, meta
+
+    def _auction(self, world, speed, meters, deadline):
+        self._release_expired(world, speed, meters)
+        table, _meta = self._worth_table(world, speed, meters)
+        objects = list({obj for (_person, obj) in table})
         persons = [
-            cid for cid in world.customers
-            if world.mass(cid) <= world.params.drone_kg + 1e-9
+            cid
+            for order in self.routes
+            for cid in order
+            if world.mass(cid) <= world.params.drone_kg + 1e-9 and cid not in self.held
         ]
 
         def value_of(person, obj):
-            truck_id, recovery, _slot = obj
-            order, rec_at, clocks = owners[obj]
-            if person not in order or recovery not in order or order.index(person) >= rec_at:
-                return None
-            earlier = [cid for cid in order[:rec_at] if cid != person]
-            launch_after = 0 if not earlier else earlier[-1]
-            gap = _road(meters, launch_after, recovery)
-            drone_m = _straight(world, launch_after, person) + _straight(world, person, recovery)
-            when = clocks.get(launch_after, 0.0)
-            if not igp_rendezvous_holds(gap, drone_m, when, speed, world.params, 1):
-                return None
-            worth = open_contract_value(max(gap, 1.1), gap, drone_m, when, speed, world.params, world.mass(person))
-            if worth is None or worth <= 0.0:
-                return None
-            return worth
+            return table.get((person, obj))
 
         assignment = {}
-        changed = False
-        for _round in range(max(1, len(persons) * max(1, len(objects)))):
+        bids = 0
+        limit = max(1, len(persons) * 4)
+        while bids < limit:
             pending = [cid for cid in persons if cid not in assignment]
             if not pending:
                 break
-            person = pending[0]
-            self.prices, assignment, placed = bid_once(person, objects, value_of, self.prices, assignment)
-            changed = changed or placed
-        plan = self._materialize(routes, assignment, world, speed, deadline)
-        if plan is not None:
-            ind = _evaluate(plan, world, speed, self.method, deadline)
-            self.joint_calls += 1
-            if ind.result.feasible and (self.current is None or ind.result.raw_cost < self.current.result.raw_cost):
-                self.current = ind
-                self.awards += sum(1 for obj in assignment.values() if obj is not None)
-                routes = self._routes_from_plan(ind.plan, world)
-                return routes, True
-        return routes, False
+            person = max(pending, key=lambda cid: self._best_profit(cid, objects, value_of))
+            self.prices, assignment, _placed = bid_once(person, objects, value_of, self.prices, assignment)
+            bids += 1
+        proposed = {person: obj for person, obj in assignment.items() if obj is not None}
+        flying = {person for person in proposed}
+        proposed = {person: obj for person, obj in proposed.items() if obj[1] not in flying}
+        ranked = sorted(
+            proposed.items(),
+            key=lambda item: (value_of(item[0], item[1]) or 0.0) - self.prices.get(item[1], 0.0),
+            reverse=True,
+        )
+        self.rounds += 1
+        self.loser = None
+        kept = False
+        for person, obj in ranked:
+            if person not in self._flat() or obj[1] not in self._flat():
+                continue
+            trial = dict(self.held)
+            trial[person] = obj
+            plan = self._plan_from(self.routes, trial, world, speed, deadline)
+            before = None if self.current is None else self.current.result.raw_cost
+            if not self._note(plan, world, speed, deadline):
+                worth = value_of(person, obj) or 0.0
+                self.prices[obj] = max(self.prices.get(obj, 0.0), worth)
+                if self.loser is None or worth > self.loser[0]:
+                    self.loser = (worth, person, obj[1], obj[0])
+                continue
+            after = self.current.result.raw_cost
+            if before is not None and after >= before - 1e-9:
+                continue
+            self._accept(plan, world)
+            kept = True
+        self.awards = len(self.held)
+        if not kept:
+            self._nudge(world)
 
-    def _nudge(self, routes, world):
-        """拍卖已经平衡时，把一个仍在车上的轻货在本车序列里后移一位，让席位重开。"""
-        for order in routes:
-            light = [cid for cid in order if world.mass(cid) <= world.params.drone_kg + 1e-9]
-            if len(light) < 2:
+    def _best_profit(self, person, objects, value_of):
+        best = 0.0
+        for obj in objects:
+            worth = value_of(person, obj)
+            if worth is None:
                 continue
-            cid = light[0]
-            index = order.index(cid)
-            if index + 1 >= len(order):
-                continue
-            moved = list(order)
-            moved[index], moved[index + 1] = moved[index + 1], moved[index]
-            order[:] = moved
-            return routes
-        return routes
+            best = max(best, worth - self.prices.get(obj, 0.0))
+        return best
 
-    def _materialize(self, routes, assignment, world, speed, deadline):
-        flying = {}
-        for person, obj in assignment.items():
-            if obj is None:
+    def _release_expired(self, world, speed, meters):
+        """飞走之后时钟变了。席位不再满足 IGP 时，客户回到这辆卡车，价格不删。"""
+        for person, obj in list(self.held.items()):
+            truck_id, recovery, _slot = obj
+            order = list(self.routes[truck_id])
+            if recovery not in order:
+                self._insert(person, obj)
+                del self.held[person]
                 continue
-            truck_id, recovery, slot = obj
-            flying.setdefault(truck_id, []).append((person, recovery, slot))
-        trucks = []
-        covered = []
-        for truck_id, order in enumerate(routes):
-            taken = {person for person, _recovery, _slot in flying.get(truck_id, [])}
-            ground = [cid for cid in order if cid not in taken]
-            stops = [Stop(cid, True) for cid in ground]
-            sorties = []
-            for person, recovery, slot in flying.get(truck_id, []):
-                if recovery not in ground:
-                    return None
-                rec_i = ground.index(recovery)
-                bound = _bind_sortie_path(world, stops, rec_i, speed, deadline, mileage_ratio=0.5)
-                if bound is None:
-                    return None
-                arc_id, mileage = bound
-                sorties.append(Sortie(slot, [person], rec_i, arc_id, mileage, rec_i, False))
-                covered.append(person)
-            covered.extend(ground)
-            trucks.append(TruckRoute(truck_id, stops, sorties))
-        if set(covered) != set(world.customers) or len(covered) != len(set(covered)):
+            if person not in order:
+                order.insert(order.index(recovery), person)
+            clocks = _clocks(order, world, speed, meters)
+            if self._one_worth(person, obj, order, clocks, world, speed, meters) is None:
+                self._insert(person, obj)
+                del self.held[person]
+
+    def _one_worth(self, person, obj, order, clocks, world, speed, meters):
+        _truck_id, recovery, _slot = obj
+        if person not in order or recovery not in order or order.index(person) >= order.index(recovery):
             return None
-        return Plan(self.method, world.instance_name, world.seed, trucks)
+        if world.mass(person) > world.params.drone_kg + 1e-9:
+            return None
+        earlier = [cid for cid in order[: order.index(person)]]
+        launch_after = 0 if not earlier else earlier[-1]
+        nxt = order[order.index(person) + 1]
+        detour = (
+            _road(meters, launch_after, person)
+            + _road(meters, person, nxt)
+            - _road(meters, launch_after, nxt)
+        )
+        gap = _gap_meters(order, launch_after, recovery, meters)
+        drone_m = _straight(world, launch_after, person) + _straight(world, person, recovery)
+        when = clocks.get(launch_after, 0.0)
+        if not igp_rendezvous_holds(gap, drone_m, when, speed, world.params, 1):
+            return None
+        worth = open_contract_value(detour, gap, drone_m, when, speed, world.params, world.mass(person))
+        if worth is None or worth <= 0.0:
+            return None
+        return worth
 
-    def _routes_from_plan(self, plan: Plan, world):
+    def _flat(self):
+        return {cid for order in self.routes for cid in order}
+
+    def _insert(self, person, obj):
+        truck_id, recovery, _slot = obj
+        order = self.routes[truck_id]
+        if person in order:
+            return
+        if recovery in order:
+            order.insert(order.index(recovery), person)
+        else:
+            order.append(person)
+
+    def _nudge(self, world):
+        """没成交的最高出价者沿本车向他要的接机点挪一位，席位按新时钟重开。"""
+        loser = getattr(self, "loser", None)
+        if loser is not None:
+            _worth, person, recovery, truck_id = loser
+            order = self.routes[truck_id]
+            if person in order and recovery in order:
+                i = order.index(person)
+                j = order.index(recovery)
+                if i + 1 < j:
+                    order[i], order[i + 1] = order[i + 1], order[i]
+                    return
+                if i > 0:
+                    order[i], order[i - 1] = order[i - 1], order[i]
+                    return
+        for order in self.routes:
+            light = [cid for cid in order if world.mass(cid) <= world.params.drone_kg + 1e-9]
+            if len(order) < 2 or not light:
+                continue
+            index = order.index(light[self.rng.randrange(len(light))])
+            other = index + 1 if index + 1 < len(order) else index - 1
+            order[index], order[other] = order[other], order[index]
+            return
+
+    def _plan_from(self, routes, held, world, speed, deadline):
+        working = [list(order) for order in routes]
+        while len(working) < world.n_trucks:
+            working.append([])
+        for person, (truck_id, recovery, _slot) in held.items():
+            order = working[truck_id]
+            if person in self._flat() or person in order:
+                continue
+            if recovery in order:
+                order.insert(order.index(recovery), person)
+            else:
+                order.append(person)
+        trucks = [
+            TruckRoute(i, [Stop(cid, True) for cid in order], [])
+            for i, order in enumerate(working[: world.n_trucks])
+        ]
+        plan = Plan(self.method, world.instance_name, world.seed, trucks)
+        for person, obj in held.items():
+            drafted = self._peel_person(plan, person, obj, world, speed, deadline)
+            if drafted is not None:
+                plan = drafted
+        return plan
+
+    def _peel_person(self, plan, person, obj, world, speed, deadline):
+        truck_id, recovery, slot = obj
+        truck = next((item for item in plan.trucks if item.truck_id == truck_id), None)
+        if truck is None:
+            return None
+        ids = [stop.customer_id for stop in truck.stops]
+        if person not in ids or recovery not in ids:
+            return None
+        index = ids.index(person)
+        rec = ids.index(recovery)
+        if rec <= index:
+            return None
+        return _peel_at(
+            plan, truck, index, world, speed, deadline,
+            recovery_index=rec, slot=slot, rng=self.rng,
+        )
+
+    def _accept(self, plan, world):
         routes = []
         seen = set()
+        held = {}
         for truck in plan.trucks:
-            order = [stop.customer_id for stop in truck.stops if stop.customer_id not in seen]
-            seen.update(order)
+            order = []
+            for stop in truck.stops:
+                if stop.ground and stop.customer_id not in seen:
+                    order.append(stop.customer_id)
+                    seen.add(stop.customer_id)
             for sortie in truck.sorties:
-                for cid in sortie.customers:
-                    if cid not in seen:
-                        order.append(cid)
-                        seen.add(cid)
+                if not sortie.customers:
+                    continue
+                person = sortie.customers[0]
+                seen.add(person)
+                if 0 <= sortie.recovery_index < len(truck.stops):
+                    recovery = truck.stops[sortie.recovery_index].customer_id
+                    held[person] = (truck.truck_id, recovery, sortie.drone_slot)
             routes.append(order)
         while len(routes) < world.n_trucks:
             routes.append([])
-        return routes
+        for cid in world.customers:
+            if cid not in seen:
+                routes[0].append(cid)
+                held.pop(cid, None)
+        self.routes = routes
+        self.held = held
