@@ -27,23 +27,22 @@ def test_the_same_feasible_contract_saves_more_labor_while_the_truck_is_slow():
     assert early > late
 
 
-def test_auction_raises_the_price_of_the_feasible_slot_only():
-    from td_synhgs.clock_auction import ClockAuction, bid_once
+def test_certificate_fails_at_a_later_speed_boundary_and_or_opt_moves_that_customer():
+    from td_synhgs.kinetic_cert import KineticFusion, certificate_failure, or_opt
+    from td_synhgs.rendezvous import igp_rendezvous_holds
 
-    def value_of(person, obj):
-        if obj == "late":
-            return None
-        return 10.0 if person == 1 else 4.0
-
-    prices, assignment, placed = bid_once(1, ["early", "late"], value_of, {}, {})
-    assert placed is True
-    assert assignment[1] == "early"
-    assert prices["early"] > 0.0
-    prices, assignment, _placed = bid_once(2, ["early", "late"], value_of, prices, assignment)
-    assert assignment[2] == "early"
-    assert 1 not in assignment or assignment.get(1) != "early"
+    params = load_params()
+    speed = SpeedModel(params)
+    fail = certificate_failure(0.0, 4000.0, 11000.0, speed, params, 1)
+    assert fail is not None and fail > 0.0
+    assert igp_rendezvous_holds(4000.0, 11000.0, 0.0, speed, params, 1)
+    assert igp_rendezvous_holds(4000.0, 11000.0, fail, speed, params, 1) is False
+    assert certificate_failure(8000.0, 8000.0, 4000.0, speed, params, 1) is None
+    moved = or_opt((1, 2, 3, 4, 5), 1, 2, 0)
+    assert moved == [2, 3, 1, 4, 5]
+    assert set(moved) == {1, 2, 3, 4, 5}
     host = make_world("C101-50", 60, load_params())
-    assert host.params.offline_name == "CAF"
-    paper = ClockAuction(host, 1, method_name=host.params.offline_name)
-    assert paper.method == "CAF"
+    assert host.params.offline_name == "KCF"
+    paper = KineticFusion(host, 1, method_name=host.params.offline_name)
+    assert paper.method == "KCF"
     assert td_synhgs is not None

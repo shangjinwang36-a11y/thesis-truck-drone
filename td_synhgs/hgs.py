@@ -1,6 +1,6 @@
 """评价、巨路径交叉和变异。
 
-本文离线方法是 clock_auction.ClockAuction（CAF，时钟拍卖融合）。
+本文离线方法是 kinetic_cert.KineticFusion（KCF，动证书融合）。
 TD-SynHGS 的种群核在 road_hgs，只作对照，种群是场景里的 μ=6、λ=8。
 """
 
@@ -44,8 +44,8 @@ def td_synhgs(
         from .road_hgs import RoadHGSSearch
         solver = RoadHGSSearch(world, seed, mu=mu, lam=lam, method_name=name)
         return solver.advance(world, time_limit_s)
-    from .clock_auction import ClockAuction
-    return ClockAuction(world, seed, method_name=name).advance(world, time_limit_s)
+    from .kinetic_cert import KineticFusion
+    return KineticFusion(world, seed, method_name=name).advance(world, time_limit_s)
 
 
 def _evaluate(plan: Plan, world: World, speed: SpeedModel, name: str, deadline: float | None = None) -> Individual:
