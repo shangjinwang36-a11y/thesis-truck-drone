@@ -1,6 +1,6 @@
 """同起点离线融合重跑。标签 offline-fusion-20261208。
 
-本文方法是 TD-CPS。TD-SynHGS、Fan-Q、Q-original 是对照。
+本文方法是 TD-ARF。TD-SynHGS、Fan-Q、Q-original 是对照。
 起点字节沿用 fairness-fixed-20261208 的 start.pkl。Q-original 只关闭航次保留。
 """
 import argparse
@@ -23,8 +23,8 @@ from td_synhgs.params import ROOT, load_params
 
 TAG = "offline-fusion-20261208"
 CASES = [("C101-50", 60, 180), ("RC101-100", 61, 600)]
-ARMS = ["TD-CPS", "TD-SynHGS", "Fan-Q", "Q-original"]
-PAPER = "TD-CPS"
+ARMS = ["TD-ARF", "TD-SynHGS", "Fan-Q", "Q-original"]
+PAPER = "TD-ARF"
 PREVIOUS = {
     ("C101-50", 60, 0): "780455ca9c46d382cc470ece711a82adc2e05b1f1fb695e461f01e2547860574",
     ("RC101-100", 61, 0): "35cf040fe1e02b280b480604f1a6d9ee2fac3ba7e57328b9f626960116c7defd",
@@ -94,7 +94,7 @@ def execute(case, day, base, rep, arm, start_hash, out):
         elif arm == "Fan-Q":
             if not state.keep_sorties or state.distance != "road" or not layer.get("retain"):
                 raise ValueError("Fan-Q shared layer is not fully on")
-        elif arm in ("TD-CPS", "TD-SynHGS"):
+        elif arm in ("TD-ARF", "TD-CPS", "TD-SynHGS"):
             if not layer.get("retain") or not layer.get("joint_rebuild") or not layer.get("road_insertion"):
                 raise ValueError(f"{arm} shared layer is not fully on: {layer}")
             if not layer.get("structural_restart"):
@@ -176,13 +176,13 @@ def main():
         tag=TAG, cases=CASES, arms=ARMS, starts=args.starts,
         start_sha256={f"{c}|{d}|{r}": h for (c, d, r), h in starts.items()},
         rule=("Same start bytes as fairness-fixed-20261208. Two wall tiers, cold replay. "
-              "Paper method is TD-CPS. TD-SynHGS, Fan-Q and Q-original are comparators. "
-              "Shared layer on for TD-CPS, TD-SynHGS and Fan-Q: giant-tour split, 12 road-meter "
-              "destroy/repair moves, sortie retain-and-rebind, joint rebuild, structural restart. "
-              "Q-original is Fan-Q with flight retention off. TD-CPS kernel is the three-pulse "
-              "ledger, the road-proxy gate, and a forced air pulse after an accepted ground pulse. "
-              "TD-CPS does not use mu/lambda. TD-SynHGS keeps mu=6 lambda=8. Ground pulses intensify "
-              "at most 140 times; comparator decodes stay at 160. One start is not a five-start median. "
+              "Paper method is TD-ARF. TD-SynHGS, Fan-Q and Q-original are comparators. "
+              "Shared layer on for TD-ARF, TD-SynHGS and Fan-Q. "
+              "Q-original is Fan-Q with flight retention off. TD-ARF selects customers by "
+              "time-period arc residual and reinserts them by period-time before sortie redo. "
+              "It does not use mu/lambda or a 12-action Q-table. TD-SynHGS keeps mu=6 lambda=8. "
+              "Sortie intensification uses the shared decoder cap of 160. "
+              "One start is not a five-start median. "
               "The desktop plateau network is not in git; costs are on the recovered engine."),
     )
     atomic_write(out / "registration.json", json_bytes(spec))

@@ -14,6 +14,7 @@ from run_inshift_experiment import make_world
 from td_synhgs.construct import aerial_count, build_plan
 from td_synhgs.fan_search import ComparisonSearch
 from td_synhgs.formal import atomic_write, json_bytes
+from td_synhgs.arc_residual import ArcResidualSearch
 from td_synhgs.coupled_pulse import CoupledPulseSearch
 from td_synhgs.hgs import HGSSearch
 from td_synhgs.road_hgs import RoadHGSSearch
@@ -39,7 +40,7 @@ def protocol(phase,workers):
            ROOT/"run_inshift_experiment.py",ROOT/"audit_frozen_shifts.py",ROOT/"certify_comparison.py"]
     return dict(phase=phase,workers=workers,cases=cases,
                 days=list(HELD if hold else (0,1)),starts=2 if phase=="screen" else 5,
-                arms=["TD-CPS","TD-SynHGS",*BENCHMARKS] if hold else ["TD-CPS",*HGS,*BENCHMARKS],
+                arms=["TD-ARF","TD-SynHGS",*BENCHMARKS] if hold else ["TD-ARF",*HGS,*BENCHMARKS],
                 base_seconds={c:(180 if c.endswith("-50") else 600)/(4 if phase=="screen" else 1) for c in cases},
                 tiers=[1,2],files={str(p.relative_to(ROOT)):digest(p.read_bytes()) for p in paths},
                 planned_holdout_seeds=list(HELD),primary="median raw whole-shift cost over paired starts",
@@ -48,7 +49,7 @@ def protocol(phase,workers):
                 advantage="Per case at 2T: at least 9/10 cheaper paired day medians and positive mean paired percentage saving against each claimed rival.",
                 physical="one nominal speed model, simulator and cold independent ledger for every arm; shared road-meter insertion and relatedness on that network for every arm",
                 wall_time="All arms return unused local time to native search under the original absolute deadline. The 8% reserve is an upper bound. SA has no permutation-refinement reserve.",
-                adaptation="Paper method is TD-CPS (coupled pulses), not TD-SynHGS. Shared layer on unless a flag says otherwise: giant-tour split, the 12 road-meter destroy/repair moves, sortie retain-and-rebind, joint truck-sortie rebuild, and structural restart inside the common 8% escape. TD-CPS kernel is the three-pulse ledger, the road-proxy gate, and the forced air pulse after an accepted ground pulse. It does not use mu/lambda or a Q-table. TD-SynHGS is the HGS comparator (mu/lambda 6/8). Fan-Q keeps its Q-table. Q-original is Fan-Q with sortie retention off and the other shared operators still on. Comparator decodes still intensify for 160 evaluations; TD-CPS ground pulses use at most 140.",
+                adaptation="Paper method is TD-ARF (time-period arc residual fusion), not TD-SynHGS and not Fan-Q. Shared layer on unless a flag says otherwise. TD-ARF selects the customer whose truck detour is amplified by a slow speed period, or whose sortie is a tight recovery in free flow, then reinserts that customer by period-time and redoes sorties. Commit only if the simulated shift improves. Customer memory is not a 12-action Q-table. TD-SynHGS keeps mu=6 lambda=8. Fan-Q keeps its Q-table. Q-original is Fan-Q with sortie retention off. Sortie intensification uses the shared decoder cap of 160.",
                 uncertainty="seed-level paired relative savings; percentile paired bootstrap on ten held-out seeds only")
 
 
@@ -97,7 +98,9 @@ def run_job(job,arm,base,start_hash,tiers=(1,2),extendible=True):
         clear_route_cache()
         begin=perf_counter()
         if solver is None:
-            if arm == "TD-CPS":
+            if arm == "TD-ARF":
+                solver=ArcResidualSearch(w,seed,start=p)
+            elif arm == "TD-CPS":
                 solver=CoupledPulseSearch(w,seed,start=p)
             elif arm in ("TD-SynHGS","HGS-fragment-only","HGS-no-splice","HGS-no-window-rebuild","HGS-no-launch-refinement","HGS-no-regret","HGS-no-seed-order","HGS-no-pair-education","HGS-unranked-pairs","HGS-no-shift-split","HGS-no-ground-education","HGS-no-immigration","HGS-no-route-merge","HGS-no-ground-air-exchange","HGS-pair-only"):
                 solver=RoadHGSSearch(w,seed,variant=HGS.get(arm,"paired"),start=p)

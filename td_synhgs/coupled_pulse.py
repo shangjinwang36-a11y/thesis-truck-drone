@@ -1,16 +1,19 @@
 """TD-CPS：分时耦合脉冲搜索。本文的离线方法。
 
-框架不是种群遗传，也不是 Q 表。一个在位方案，外加最多四个档案。
-每一拍只做三种脉冲之一：空中、地面、耦合。地面脉冲先用巨路径的路网代理
-费用挡掉明显更差的动作，被接受之后下一拍强制做空中脉冲。耦合脉冲把
-路网遗憾插入和航次重做收成同一步。三种脉冲谁更常被选，由脉冲记账决定，
-不是 12 动作上的 Q 表。
+框架不是种群遗传，也不是 Q 表。一条在位巨路径（已提交的整班方案），一条影子巨路径
+（未提交的探索）。每一拍只做三种脉冲之一：
 
-共用层（切分、12 动作、保留、联合重建、结构重启）对对照臂同样开放。
-TD-SynHGS、Fan-Q、Q-original 不读这个记账，也不走「地面接受后强制空中」。
+- 空中：顺序不动，把当前最优的航次重做到共用解码器的强化上限。
+- 地面：只改影子顺序。共用动作按耦合代理排序，然后用航次重做给这条顺序定价。
+- 耦合：在位顺序与影子顺序做一次顺序交叉，交叉子代和在位子代都做航次重做，仿真更好的一条才提交。
+
+地面或耦合改过的顺序，只有整班费用下降才写入在位方案。日程不看墙钟比例：
+破坏规模、耦合加权和结构重启都按客户数伸缩。航次强化上限等于共用解码器的默认上限。
+切分、12 动作、OX、保留、联合重建、结构重启都在共用模块里，对照臂可以调用。
 """
 from __future__ import annotations
 
+from math import inf
 from random import Random
 from time import perf_counter
 
@@ -24,12 +27,14 @@ from .hgs import (
     _rank_key,
     _sequences,
 )
-from .permutation import SHARED_ACTIONS, Decoder
+from .permutation import SHARED_ACTIONS, Decoder, ox
 from .search_budget import SearchRecord, Stage, spend_search_budget
-from .shared_search import joint_rebuild, rebind_plan, structural_restart
+from .shared_search import rebind_plan, structural_restart
 from .speeds import SpeedModel
 
 AIR, GROUND, COUPLE = 0, 1, 2
+# 与共用 Decoder.decode 的默认上限相同。强化自己会在邻域不再改进时停下。
+COMMIT_EVALS = int(Decoder.decode.__defaults__[0])
 
 
 def accept_proxy(proxy: float, limit, draw: float, slack: float = 1.25, explore: float = 0.12) -> bool:
@@ -44,12 +49,26 @@ def accept_proxy(proxy: float, limit, draw: float, slack: float = 1.25, explore:
     return draw < explore
 
 
-def sample_pulse(ledger, stagnant: int, unit: float, explore: float) -> int:
-    """按记账抽样。四分之一的拍均匀探索。停滞久了提高耦合脉冲的权重。"""
+def couple_boost_after(customers: int) -> int:
+    """连续这么多拍没有改进，就把抽样重量拨给耦合脉冲。按客户数，不按墙钟。"""
+    return max(1, int(customers) // 5)
+
+
+def ruin_phase(stagnant: int, customers: int) -> int:
+    """停滞越久，破坏段越小：先改结构，再在已经不错的顺序上收束。"""
+    if stagnant < couple_boost_after(customers):
+        return 0
+    if stagnant < max(1, int(customers) // 2):
+        return 1
+    return 2
+
+
+def sample_pulse(ledger, stagnant: int, unit: float, explore: float, couple_after: int = 10**9) -> int:
+    """按记账抽样。四分之一的拍均匀探索。停滞超过 couple_after 时提高耦合脉冲的权重。"""
     if explore < 0.25:
         return int(unit * 3) % 3
     weights = [max(0.2, float(item)) for item in ledger]
-    if stagnant >= 12:
+    if stagnant >= couple_after:
         weights[COUPLE] *= 3.0
     total = sum(weights)
     mark = unit * total
@@ -59,6 +78,14 @@ def sample_pulse(ledger, stagnant: int, unit: float, explore: float) -> int:
         if mark <= acc:
             return index
     return COUPLE
+
+
+def pick_screened_move(scored, draw: float):
+    """四条共用动作里按耦合代理费用取最好的一条。四分之一的抽查改取次好。"""
+    ranked = sorted(scored, key=lambda item: item[0])
+    if len(ranked) > 1 and draw < 0.25:
+        return ranked[1]
+    return ranked[0]
 
 
 def touch_ledger(ledger, pulse: int, improved: bool) -> list[float]:
@@ -74,6 +101,40 @@ def giant_order(plan) -> tuple:
     return tuple(cid for seq in _sequences(plan) for cid in seq)
 
 
+def covers(order, world) -> bool:
+    return bool(order) and len(order) == len(world.customers) and set(order) == set(world.customers)
+
+
+def couple_proxy(decoder, order, deadline) -> float:
+    """路网切分费用减去轻货可飞绕路。只用于脉冲核挑动作，不代替仿真。
+
+    绕路能被无人机拿走时，纯卡车最短会偏爱把这些客户留在卡车上。
+    这里按航程把这类绕路从代理里减掉一截，再交给解码器做真正的航次。
+    """
+    road = decoder.split_cost(order, deadline)
+    if road == inf:
+        return road
+    params = decoder.world.params
+    bonus = 0.0
+    seq = (0,) + tuple(order) + (0,)
+    for index in range(1, len(seq) - 1):
+        customer = seq[index]
+        mass = decoder.mass[customer]
+        if mass > params.drone_kg:
+            continue
+        reach = params.range_intercept_m - params.range_slope * mass
+        if reach <= 0.0:
+            continue
+        left, right = seq[index - 1], seq[index + 1]
+        if decoder.d[left][customer] > reach or decoder.d[customer][right] > reach or decoder.d[left][right] > reach:
+            continue
+        detour = decoder.d[left][customer] + decoder.d[customer][right] - decoder.d[left][right]
+        if detour > 0.0:
+            bonus += detour
+    # 绕路米数就是卡车可能省下的米数。仿真会丢掉飞不了的部分，这里不另乘折扣。
+    return road - bonus
+
+
 class CoupledPulseSearch:
     def __init__(self, world, seed, start=None, method_name=None):
         self.world = world
@@ -81,7 +142,8 @@ class CoupledPulseSearch:
         self.method = method_name or "TD-CPS"
         self.rng = Random(seed)
         self.record = SearchRecord()
-        self.ledger = [1.0, 3.0, 0.6]
+        self.ledger = [1.0, 1.0, 1.0]
+        self.commit_evals = COMMIT_EVALS
         self._last_restart_pulse = -1000
         self.pulses = 0
         self.proxy_skips = 0
@@ -92,6 +154,8 @@ class CoupledPulseSearch:
         self.order = None
         self.working = None
         self.working_proxy = None
+        self.shadow = None
+        self.shadow_proxy = None
         self.current = None
         self.decoder = None
         self.proxy_limit = None
@@ -165,13 +229,24 @@ class CoupledPulseSearch:
         for order in self.decoder.seeds:
             check_deadline(deadline)
             order = tuple(order)
-            ranked.append((self.decoder.split_cost(order, deadline), order))
+            if not covers(order, world):
+                continue
+            ranked.append((couple_proxy(self.decoder, order, deadline), order))
         ranked.sort()
-        for _proxy, order in ranked[:4]:
+        # 每个卡车位一条种子就够双轨起步。航次强化用共用解码器的默认上限。
+        seed_cap = max(2, world.n_trucks)
+        feasible_orders = []
+        for _proxy, order in ranked[:seed_cap]:
             check_deadline(deadline)
-            ind = self.decoder.decode(order, deadline, max_evals=80)
+            ind = self.decoder.decode(order, deadline, max_evals=self.commit_evals)
             self.pulses += 1
             self._accept(ind, order, deadline)
+            if ind is not None and ind.result.feasible:
+                feasible_orders.append(order)
+        if len(feasible_orders) > 1:
+            self.shadow = feasible_orders[1]
+        elif len(ranked) > 1:
+            self.shadow = ranked[1][1]
         self.working = self.order
         self.working_proxy = self.proxy_limit
 
@@ -188,19 +263,21 @@ class CoupledPulseSearch:
             self.force_air = False
             self.forced_air += 1
         else:
-            kind = sample_pulse(self.ledger, self.stagnant, self.rng.random(), self.rng.random())
+            kind = sample_pulse(
+                self.ledger, self.stagnant, self.rng.random(), self.rng.random(),
+                couple_after=couple_boost_after(len(world.customers)),
+            )
         before = self.record.best.result.raw_cost if self.record.best is not None else None
         if kind == GROUND and self.use_joint:
-            ind = self._ground(world, deadline)
+            ind = self._shadow_step(world, deadline)
             if ind is None:
                 self.proxy_skips += 1
-                if self.proxy_skips % 8 == 0 and self.use_joint:
-                    ind = self._couple(world, speed, deadline)
-                    kind = COUPLE
-                else:
-                    return
+                return
         elif kind == COUPLE and self.use_joint:
-            ind = self._couple(world, speed, deadline)
+            ind = self._fuse(world, deadline)
+            if ind is None:
+                self.proxy_skips += 1
+                return
         else:
             ind = self._air(world, deadline)
             kind = AIR
@@ -209,56 +286,98 @@ class CoupledPulseSearch:
         self.ledger = touch_ledger(self.ledger, kind, improved)
         if improved:
             self.stagnant = 0
-            if kind == GROUND:
+            if kind != AIR:
                 self.force_air = True
         else:
             self.stagnant += 1
         if ind is not None:
             self._accept(ind, giant_order(ind.plan), deadline)
 
-    def _ground(self, world, deadline):
-        order = self.working or self.order or giant_order(self.current.plan)
-        if len(order) != len(world.customers):
-            order = giant_order(self.current.plan)
-        action = SHARED_ACTIONS[self.pulses % len(SHARED_ACTIONS)]
-        phase = 0 if self.stagnant < 20 else 1
+    def _phase(self, world) -> int:
+        return ruin_phase(self.stagnant, len(world.customers))
+
+    def _best_order(self, world):
+        best = self.record.best
+        if best is not None:
+            order = giant_order(best.plan)
+            if covers(order, world):
+                return order
+        if covers(self.order, world):
+            return tuple(self.order)
+        return giant_order(self.current.plan)
+
+    def _screen(self, order, phase: int, deadline):
         base = self.record.best or self.current
-        self.decoder.refresh_urgency(base)
-        moved = tuple(self.decoder.move(order, action, phase, self.rng, deadline))
-        proxy = self.decoder.split_cost(moved, deadline)
-        limit = self.working_proxy if self.working_proxy is not None else self.proxy_limit
-        if not accept_proxy(proxy, limit, self.rng.random(), slack=1.35, explore=0.30):
-            return None
-        ind = self.decoder.decode(moved, deadline, max_evals=140)
-        if ind is not None and ind.result.feasible:
-            ceiling = None
-            if self.record.best is not None and self.record.best.result.feasible:
-                ceiling = self.record.best.result.raw_cost * 1.12
-            if ceiling is None or ind.result.raw_cost <= ceiling:
-                self.working = moved
-                self.working_proxy = proxy
+        if base is not None:
+            self.decoder.refresh_urgency(base)
+        scored = []
+        for offset in range(4):
+            check_deadline(deadline)
+            action = SHARED_ACTIONS[(self.pulses + offset) % len(SHARED_ACTIONS)]
+            moved = tuple(self.decoder.move(order, action, phase, self.rng, deadline))
+            scored.append((couple_proxy(self.decoder, moved, deadline), action, moved))
+        return pick_screened_move(scored, 1.0), scored
+
+    def _price(self, order, deadline):
+        """航次重做之后才有资格提交。上限与共用解码器相同。"""
+        self.joint_calls += 1
+        return self.decoder.decode(order, deadline, max_evals=self.commit_evals)
+
+    def _shadow_step(self, world, deadline):
+        parent = self.shadow if covers(self.shadow, world) else self._best_order(world)
+        chosen, scored = self._screen(parent, self._phase(world), deadline)
+        _proxy, _action, moved = chosen
+        self.shadow = moved
+        self.shadow_proxy = _proxy
+        ranked = sorted(scored, key=lambda item: item[0])
+        if len(ranked) > 1 and ranked[0][2] == moved:
+            self.shadow = ranked[1][2]
+            self.shadow_proxy = ranked[1][0]
+        return self._price(moved, deadline)
+
+    def _fuse(self, world, deadline):
+        """在位编辑和影子交叉各出一条顺序，两条都做航次重做，仿真更好的才返回。"""
+        best = self._best_order(world)
+        shadow = self.shadow if covers(self.shadow, world) else None
+        phase = self._phase(world)
+        chosen, scored = self._screen(best, phase, deadline)
+        proposals = [chosen]
+        parent = None
+        if shadow is not None and shadow != best:
+            parent = ox(best, shadow, self.rng)
+        elif self.archive:
+            donor = giant_order(min(self.archive, key=_rank_key).plan)
+            if covers(donor, world) and donor != best:
+                parent = ox(best, donor, self.rng)
+        if parent is not None:
+            crossed, _crossed_scored = self._screen(parent, phase, deadline)
+            if crossed[2] != chosen[2]:
+                proposals.append(crossed)
+        ind = None
+        kept = None
+        for _proxy, _action, moved in proposals:
+            trial = self._price(moved, deadline)
+            if ind is None or _rank_key(trial) < _rank_key(ind):
+                if kept is not None:
+                    self.shadow = kept
+                ind = trial
+                kept = moved
+            else:
+                self.shadow = moved
+        if self.shadow is None:
+            ranked = sorted(scored, key=lambda item: item[0])
+            alternate = ranked[1] if len(ranked) > 1 and ranked[0][2] == chosen[2] else ranked[0]
+            self.shadow = alternate[2]
+            self.shadow_proxy = alternate[0]
         return ind
 
     def _air(self, world, deadline):
         self._anchor_best(world)
         plan = intensify_sorties(
-            self.current.plan, world, self.rng, deadline=deadline, max_evals=48, keep_flights=(),
+            self.current.plan, world, self.rng, deadline=deadline,
+            max_evals=self.commit_evals, keep_flights=(),
         )
         return _evaluate(plan, world, SpeedModel(world.params), self.method, deadline)
-
-    def _couple(self, world, speed, deadline):
-        self._anchor_best(world)
-        size = len(world.customers)
-        remove = max(2, size // 10)
-        rebuilt = joint_rebuild(
-            self.current.plan, world, speed, self.rng, deadline,
-            remove=remove, keep_sorties=bool(self.keep_sorties),
-        )
-        self.joint_calls += 1
-        rebuilt = intensify_sorties(
-            rebuilt, world, self.rng, deadline=deadline, max_evals=36, keep_flights=(),
-        )
-        return _evaluate(rebuilt, world, speed, self.method, deadline)
 
     def _improved(self, before, ind) -> bool:
         if self.record.best is None or ind is None or not ind.result.feasible:
@@ -274,18 +393,16 @@ class CoupledPulseSearch:
         self._remember(ind)
         if self.current is None or _rank_key(ind) < _rank_key(self.current):
             self.current = ind
-            customers = self.decoder.world.customers if self.decoder is not None else None
-            if customers is not None and order and set(order) == set(customers) and len(order) == len(customers):
+            if self.decoder is not None and covers(order, self.decoder.world):
                 self.order = tuple(order)
-                if self.decoder is not None:
-                    try:
-                        proxy = self.decoder.split_cost(self.order, deadline)
-                    except DeadlineExceeded:
-                        return
-                    if self.proxy_limit is None or proxy < self.proxy_limit:
-                        self.proxy_limit = proxy
-                    self.working = tuple(order)
-                    self.working_proxy = proxy
+                try:
+                    proxy = couple_proxy(self.decoder, self.order, deadline)
+                except DeadlineExceeded:
+                    return
+                if self.proxy_limit is None or proxy < self.proxy_limit:
+                    self.proxy_limit = proxy
+                self.working = tuple(order)
+                self.working_proxy = proxy
 
     def _remember(self, ind):
         if not ind.result.feasible:
@@ -298,14 +415,15 @@ class CoupledPulseSearch:
                     self.archive[index] = ind
                 return
         self.archive.append(ind)
-        if len(self.archive) > 4:
+        if len(self.archive) > max(2, self.world.n_trucks):
             self.archive.sort(key=_rank_key)
             del self.archive[-1]
 
     def _maybe_restart(self, world, stage):
         if not self.use_restart or self.record.best is None or self.current is None:
             return
-        if self.stagnant < 48 or self.pulses - self._last_restart_pulse < 40:
+        customers = len(world.customers)
+        if self.stagnant < customers or self.pulses - self._last_restart_pulse < customers:
             return
         self._last_restart_pulse = self.pulses
         before = self.record.best.result.raw_cost
@@ -316,19 +434,16 @@ class CoupledPulseSearch:
         ind = _evaluate(rebuilt, world, stage.speed, self.method, stage.main_end)
         order = giant_order(rebuilt)
         adopted = False
-        if set(order) == set(world.customers) and len(order) == len(world.customers):
+        if covers(order, world):
             self._remember(ind)
             if _rank_key(ind) < _rank_key(self.current):
                 self.current = ind
                 self.order = order
                 adopted = True
-        if not adopted and self.archive:
-            jump = min(self.archive, key=_rank_key)
-            if jump.signature != self.current.signature and _rank_key(jump) <= _rank_key(self.current):
-                self.current = jump
-                self.order = giant_order(jump.plan)
+            else:
+                self.shadow = order
         after = self.record.best.result.raw_cost if self.record.best is not None else before
-        self.stagnant = 0 if after < before - 1e-9 else 16
+        self.stagnant = 0 if after < before - 1e-9 else couple_boost_after(customers)
 
     def _anchor_best(self, world):
         best = self.record.best
@@ -337,7 +452,7 @@ class CoupledPulseSearch:
         if self.current is not None and _rank_key(self.current) <= _rank_key(best):
             return
         order = giant_order(best.plan)
-        if set(order) != set(world.customers) or len(order) != len(world.customers):
+        if not covers(order, world):
             return
         self.current = best
         self.order = order
