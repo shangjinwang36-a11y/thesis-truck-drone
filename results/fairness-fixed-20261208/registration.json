@@ -1,0 +1,26 @@
+{
+  "tag": "fairness-fixed-20261208",
+  "cases": [
+    [
+      "C101-50",
+      60,
+      180
+    ],
+    [
+      "RC101-100",
+      61,
+      600
+    ]
+  ],
+  "arms": [
+    "TD-SynHGS",
+    "Fan-Q",
+    "Q-original"
+  ],
+  "starts": 1,
+  "start_sha256": {
+    "C101-50|60|0": "780455ca9c46d382cc470ece711a82adc2e05b1f1fb695e461f01e2547860574",
+    "RC101-100|61|0": "35cf040fe1e02b280b480604f1a6d9ee2fac3ba7e57328b9f626960116c7defd"
+  },
+  "rule": "Same common start, two wall tiers, cold replay. Fan-Q keeps flights and scores insertions on turn-feasible road meters. Q-original uses the same search with flight retention off. TD-SynHGS is unchanged. One start is not a five-start median."
+}

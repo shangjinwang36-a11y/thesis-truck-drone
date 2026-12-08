@@ -1,8 +1,10 @@
 # 离线对照公平性审计（2026-12-08）
 
+补丁已经落到可运行工程上，并按新标签 `fairness-fixed-20261208` 重跑了同起点对照。旧 `retained_verified.json` 的成本结论作废。重跑的成本、平台判据和能不能写「相同条件下 Q 更差」，以 `docs/fairness-rerun-20261208.md` 和 `results/fairness-fixed-20261208/verified.json` 为准。下文保留审计当时的代码判断；其中引用旧 JSON 的百分比不再作为论文数字。
+
 审计对象是桌面目录 `td-synhgs-plateau-founder-dev` 的附件源码，以及 `snippets/` 里的 `retained_verified.json`、`plateau_rescue_verified.json` 和 `check_*.py`。当前 GitHub `main` 不含这套 `td_synhgs`，下文行号均指附件，不指本仓库旧稿。本文方法是 TD-SynHGS。Fan-Q、Q-original、ALNS-AW、SA，以及 `qhgalns.py` 里的 Q-HGALNS，都是对照。车速用语用分时车速：规划仿真走 `SpeedModel(world.params)`，时段系数来自 `configs/scenario.yaml`。
 
-这次只改了对对照侧和实验协议有影响的部分。TD-SynHGS 的路网教育、路径拼接、种群和 founder rescue 没有回退。180 秒和 600 秒的整班搜索没有重跑，文中的搜索成本都来自附件里已经冷复算过的 JSON。
+这次只改了对对照侧和实验协议有影响的部分。TD-SynHGS 的路网教育、路径拼接、种群和 founder rescue 没有回退。审计成文时整班搜索尚未重跑；重跑记录见上面的新文档。
 
 ## 1. 可以直接回答的判断
 
