@@ -43,12 +43,11 @@ def test_memory_is_per_customer_and_does_not_pick_a_flat_plan():
     assert choose_customer({1: 0.0, 2: -4.0}, {}) == 2
 
 
-def test_paper_method_is_arc_residual_fusion():
+def test_arc_residual_is_not_the_paper_method():
     host = make_world("C101-50", 60, load_params())
-    assert host.params.offline_name == "TD-ARF"
-    paper = ArcResidualSearch(host, 1, method_name=host.params.offline_name)
-    assert paper.method == "TD-ARF"
-    assert paper.shared_layer()["joint_rebuild"] is True
-    assert not isinstance(paper, RoadHGSSearch)
-    assert not isinstance(paper, ComparisonSearch)
+    assert host.params.offline_name == "TD-RCF"
+    earlier = ArcResidualSearch(host, 1)
+    assert earlier.method == "TD-ARF"
+    assert not isinstance(earlier, RoadHGSSearch)
+    assert not isinstance(earlier, ComparisonSearch)
     assert td_synhgs is not None

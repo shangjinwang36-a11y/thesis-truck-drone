@@ -94,12 +94,12 @@ online:
   beam_k: 8
 
 offline:
-  # 本文离线方法是 TD-ARF（分时弧段残差融合）。TD-SynHGS 只作对照，仍用下面的 μ、λ。
-  name: TD-ARF
+  # 本文离线方法是 TD-RCF（会合契约融合）。TD-SynHGS 只作对照，仍用下面的 μ、λ。
+  name: TD-RCF
   time_limit_s:
     customers_50: 180
     customers_100: 600
-  # 对照臂 TD-SynHGS 的种群。TD-ARF 不用 μ、λ。
+  # 对照臂 TD-SynHGS 的种群。TD-RCF 不用 μ、λ。
   mu: 6
   lambda: 8
   formal_seeds: 10

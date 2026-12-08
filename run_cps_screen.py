@@ -73,7 +73,7 @@ def screen_one(case, day, base, rep, arm, start_hash, out):
             raise ValueError("Q-original left retention on")
         if not layer.get("joint_rebuild") or not layer.get("structural_restart") or not layer.get("road_insertion"):
             raise ValueError(f"Q-original dropped a shared operator other than retention: {layer}")
-    elif arm in ("TD-ARF", "TD-CPS", "TD-SynHGS"):
+    elif arm in ("TD-RCF", "TD-CPS", "TD-SynHGS"):
         if not all(layer.get(name) for name in ("retain", "joint_rebuild", "road_insertion", "structural_restart")):
             raise ValueError(f"{arm} shared layer is not fully on: {layer}")
     return dict(
@@ -90,7 +90,7 @@ def main():
     parser.add_argument("--seconds50", type=float, default=40)
     parser.add_argument("--seconds100", type=float, default=70)
     parser.add_argument("--cases", default="all")
-    parser.add_argument("--arms", default="TD-ARF,TD-SynHGS,Q-original")
+    parser.add_argument("--arms", default="TD-RCF,TD-SynHGS,Q-original")
     args = parser.parse_args()
     wanted = None if args.cases == "all" else {item.strip() for item in args.cases.split(",") if item.strip()}
     arms = [item.strip() for item in args.arms.split(",") if item.strip()]
@@ -143,26 +143,26 @@ def main():
     table = []
     for case, day, base in cases:
         block = {row["arm"]: row for row in rows if row["case"] == case}
-        paper = block.get("TD-ARF")
+        paper = block.get("TD-RCF")
         item = dict(case=case, cap=base, start=starts[(case, day)])
         if paper is not None:
-            item["TD-ARF"] = paper["cost"]
-            item["TD-ARF_best_at"] = paper["best_at"]
-            item["TD-ARF_calls"] = paper["main_calls"]
+            item["TD-RCF"] = paper["cost"]
+            item["TD-RCF_best_at"] = paper["best_at"]
+            item["TD-RCF_calls"] = paper["main_calls"]
         for arm, row in block.items():
-            if arm == "TD-ARF":
+            if arm == "TD-RCF":
                 continue
             item[arm] = row["cost"]
             item[f"{arm}_best_at"] = row["best_at"]
             if paper is not None:
                 item[f"{arm}_gap"] = row["cost"] - paper["cost"]
-        rivals = [row["cost"] for arm, row in block.items() if arm != "TD-ARF"]
+        rivals = [row["cost"] for arm, row in block.items() if arm != "TD-RCF"]
         item["beats_all"] = bool(paper is not None and rivals and paper["cost"] < min(rivals) - 1e-6)
         table.append(item)
     atomic_write(out / "summary.json", json_bytes(table))
     print(json_bytes(table).decode(), flush=True)
     won = sum(1 for item in table if item["beats_all"])
-    print(f"SCREEN {won}/{len(table)} cases TD-ARF strictly cheaper", flush=True)
+    print(f"SCREEN {won}/{len(table)} cases TD-RCF strictly cheaper", flush=True)
 
 
 if __name__ == "__main__":

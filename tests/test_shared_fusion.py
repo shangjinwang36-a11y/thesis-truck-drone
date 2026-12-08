@@ -2,7 +2,7 @@
 from random import Random
 
 from td_synhgs.construct import build_plan
-from td_synhgs.arc_residual import ArcResidualSearch
+from td_synhgs.rendezvous import RendezvousFusion
 from td_synhgs.fan_search import ComparisonSearch
 from td_synhgs.hgs import _from_sequences, _sequences
 from td_synhgs.params import load_params
@@ -54,7 +54,7 @@ def test_education_budget_is_the_td_schedule_not_a_longer_comparator_step():
 def test_shared_flags_default_on_and_q_original_only_drops_retention():
     host = world()
     td = RoadHGSSearch(host, 1)
-    paper = ArcResidualSearch(host, 1)
+    paper = RendezvousFusion(host, 1)
     fan = ComparisonSearch("Fan-Q", 1)
     plain = ComparisonSearch("ALNS-AW", 1)
     sa = ComparisonSearch("SA", 1)
