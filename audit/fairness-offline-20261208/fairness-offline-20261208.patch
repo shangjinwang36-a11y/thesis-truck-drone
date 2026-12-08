@@ -1,0 +1,541 @@
+--- a/td_synhgs/permutation.py
++++ b/td_synhgs/permutation.py
+@@ -1,11 +1,14 @@
+ """Permutation neighborhoods for the pre-shift Fan adaptation and SA comparator."""
++from copy import deepcopy
++from heapq import heappop, heappush
+ from math import atan2, dist, inf
+ from random import Random
+ from zlib import crc32
+ 
+-from .construct import intensify_sorties
++from .construct import _rebind_sorties, intensify_sorties
+ from .deadline import check_deadline
+ from .hgs import _evaluate, _from_sequences, _sequences
++from .plan import Plan, Sortie, Stop, TruckRoute
+ 
+ 
+ def mutate(order, rng, kind=None):
+@@ -48,10 +51,128 @@
+     return sum(max(0.,min(1.,1-(w['U']-w['r'])/warning)) for w in windows)/len(windows)
+ 
+ 
++def _road_meters(world, deadline):
++    """Turn-feasible shortest-path meters on the same directed network as the simulator.
++
++    The comparator used to rank insertions by straight-line distance. Acceptance
++    still uses the road simulation, so that heuristic was not the objective.
++    """
++    net = world.network
++    nodes = {0: world.depot_node, **{c: v.node for c, v in world.customers.items()}}
++    settled_from = {}
++    for source in set(nodes.values()):
++        check_deadline(deadline)
++        heap = [(0.0, source, -1)]
++        best = {}
++        settled = {}
++        while heap:
++            meters, node, previous = heappop(heap)
++            if previous in best:
++                continue
++            best[previous] = meters
++            settled.setdefault(node, meters)
++            for arc_id in net.outgoing.get(node, ()):
++                if arc_id not in best and (previous == -1 or net.turn_allowed.get((previous, arc_id), False)):
++                    arc = net.arcs[arc_id]
++                    heappush(heap, (meters + arc.length_m, arc.head, arc_id))
++        settled_from[source] = settled
++    return {a: {b: settled_from[na].get(nb, inf) for b, nb in nodes.items()} for a, na in nodes.items()}
++
++
++def _flight_keys(plan):
++    keys = []
++    for route in plan.trucks:
++        for flight in route.sorties:
++            if 0 <= flight.recovery_index < len(route.stops):
++                keys.append((route.truck_id, tuple(flight.customers),
++                             route.stops[flight.recovery_index].customer_id))
++    return frozenset(keys)
++
++
++def _slots_fit(chosen, flight, slots):
++    if not 0 <= flight.drone_slot < slots:
++        return False
++    for other in chosen:
++        if other.drone_slot != flight.drone_slot:
++            continue
++        if not (flight.recovery_index < other.launch_leg or other.recovery_index < flight.launch_leg):
++            return False
++    return True
++
++
++def retain_sorties(template, sequences, world, speed, deadline):
++    """Keep flights whose customers and recovery host stay on one new route.
++
++    An unchanged encoded route is copied whole. Any other route keeps a flight
++    only when every customer in that flight, and its recovery customer, remain
++    in the route. Illegal launch geometry is rebound; if that fails the flight
++    is dropped rather than carried as an infeasible prop.
++    """
++    encoded = _sequences(template)
++    trucks = []
++    slots = world.params.drones_per_truck
++    limit = world.params.drone_kg
++    for index, seq in enumerate(sequences):
++        seq = tuple(seq)
++        if index < len(encoded) and seq == tuple(encoded[index]):
++            trucks.append(deepcopy(template.trucks[index]))
++            continue
++        present = set(seq)
++        candidates = []
++        for route in template.trucks:
++            for flight in route.sorties:
++                if not flight.customers or not set(flight.customers) <= present:
++                    continue
++                if not 0 <= flight.recovery_index < len(route.stops):
++                    continue
++                host = route.stops[flight.recovery_index].customer_id
++                if host not in present or host in flight.customers:
++                    continue
++                if sum(world.mass(c) for c in flight.customers) > limit + 1e-9:
++                    continue
++                candidates.append((flight, host))
++        candidates.sort(key=lambda item: (-len(item[0].customers), item[0].customers))
++        used = set()
++        hosts = set()
++        chosen = []
++        for flight, host in candidates:
++            # 接机客户必须留在地面。不能先把它选成另一条航次里的空运客户。
++            if host in used or any(c in used or c in hosts or c == host for c in flight.customers):
++                continue
++            used.update(flight.customers)
++            hosts.add(host)
++            chosen.append((flight, host))
++        ground = [cid for cid in seq if cid not in used]
++        if not ground or not chosen:
++            trucks.append(TruckRoute(template.trucks[index].truck_id, [Stop(cid, True) for cid in seq], []))
++            continue
++        position = {cid: i for i, cid in enumerate(ground)}
++        flights = []
++        for flight, host in chosen:
++            recovery = position[host]
++            launch = min(max(0, flight.launch_leg), recovery)
++            proposal = Sortie(flight.drone_slot, list(flight.customers), launch, flight.launch_arc,
++                              flight.launch_mileage, recovery, flight.swap_before)
++            if _slots_fit(flights, proposal, slots):
++                flights.append(proposal)
++        stops = [Stop(cid, True) for cid in ground]
++        rebound = _rebind_sorties(world, stops, flights, speed, deadline) if flights else None
++        if rebound is None:
++            trucks.append(TruckRoute(template.trucks[index].truck_id, [Stop(cid, True) for cid in seq], []))
++        else:
++            trucks.append(TruckRoute(template.trucks[index].truck_id, stops, rebound))
++    return Plan(template.method, template.instance, template.seed, trucks)
++
++
+ class Decoder:
+     all_fleet_sizes = True
+-    def __init__(self,world,start,speed):
++    def __init__(self,world,start,speed,keep_sorties=False,distance="euclidean"):
++        if distance not in ("euclidean","road"):
++            raise ValueError(distance)
+         self.world,self.template,self.speed=world,start.plan,speed
++        self.keep_sorties=bool(keep_sorties)
++        self.distance=distance
++        self._road_ready=False
+         xy={c:(v.x,v.y) for c,v in world.customers.items()}
+         xy[0]=world.depot_xy
+         self.d={a:{b:dist(x,y) for b,y in xy.items()} for a,x in xy.items()}
+@@ -73,6 +194,24 @@
+         self.cache={}
+         self.count=0
+ 
++    def cache_key(self,order):
++        if not self.keep_sorties:
++            return order
++        return (order, self.template.signature())
++
++    def use_flights(self,plan):
++        """Retain flights from the incumbent being edited, not only the original start."""
++        if not self.keep_sorties or plan is None:
++            return
++        self.template = plan
++        self.counts = [len(truck.assigned_customers()) for truck in plan.trucks]
++
++    def _ensure_distance(self,deadline):
++        if self.distance != "road" or self._road_ready:
++            return
++        self.d = _road_meters(self.world, deadline)
++        self._road_ready = True
++
+     def refresh_urgency(self,individual):
+         """Rank customers against the recovery and departure margins of the current schedule."""
+         if self.scored_individual is individual:
+@@ -150,25 +289,30 @@
+ 
+     def decode(self,p,deadline):
+         check_deadline(deadline)
+-        if p in self.cache:
+-            return self.cache[p]
++        self._ensure_distance(deadline)
++        key=self.cache_key(p)
++        if key in self.cache:
++            return self.cache[key]
+         from .hgs import _rank_key
+         best=None
+         for parts in self.split(p,deadline):
+             plan=_from_sequences(self.template,parts)
++            if self.keep_sorties:
++                plan=retain_sorties(self.template,parts,self.world,self.speed,deadline)
+             ind=_evaluate(plan,self.world,self.speed,"permutation",deadline)
+             if best is None or _rank_key(ind)<_rank_key(best):
+                 best=ind
+         if best is None:
+             raise ValueError("Current dataset must admit a capacity-feasible split")
+         rng=Random(crc32(bytes(p)))
+-        plan=intensify_sorties(best.plan,self.world,rng,deadline=deadline,max_evals=160)
++        kept=_flight_keys(best.plan) if self.keep_sorties else ()
++        plan=intensify_sorties(best.plan,self.world,rng,deadline=deadline,max_evals=160,keep_flights=kept)
+         result=_evaluate(plan,self.world,self.speed,"permutation",deadline)
+         best=min((best,result),key=_rank_key)
+         # Bounded storage: re-decoding an evicted chromosome produces the same plan.
+         if len(self.cache)>=128:
+             self.cache.pop(next(iter(self.cache)))
+-        self.cache[p]=best
++        self.cache[key]=best
+         self.count+=1
+         return best
+ 
+--- a/td_synhgs/fan_search.py
++++ b/td_synhgs/fan_search.py
+@@ -22,6 +22,10 @@
+         if method not in ("Fan-Q","ALNS-AW","SA"):
+             raise ValueError(method)
+         self.method,self.start=method,start
++        # Flight retention and road distance are part of the comparator, not of TD-SynHGS.
++        # Q-original in the retention check turns retention off after construction.
++        self.keep_sorties=True
++        self.distance="road"
+         self.rng=Random(seed)
+         self.record=SearchRecord()
+         self.table={}
+@@ -98,6 +102,7 @@
+     def refine(self,decoder,order,current,limit,until):
+         for i in range(limit):
+             check_deadline(until)
++            decoder.use_flights(current.plan)
+             trial=mutate(order,self.rng,i%3)
+             ind=decoder.decode(trial,until)
+             self.refinements+=1
+@@ -109,6 +114,7 @@
+         order,origin=((self.best_order,self.best_ind) if self.rng.random()<.7
+                       else self.rng.choice(self.population))
+         decoder.refresh_urgency(origin)
++        decoder.use_flights(origin.plan)
+         for _ in range(4):
+             action=self.action(state,progress)
+             order=decoder.move(order,action,state[0],self.rng,until)
+@@ -151,8 +157,8 @@
+                 if self.current is None:
+                     self.current=ind
+                     self.reference=ind
+-                decoder=Decoder(world,self.reference,stage.speed)
+-                decoder.cache[decoder.initial]=self.reference
++                decoder=Decoder(world,self.reference,stage.speed,self.keep_sorties,self.distance)
++                decoder.cache[decoder.cache_key(decoder.initial)]=self.reference
+                 first=self.current_order is None
+                 if first:
+                     self.current_order=decoder.initial
+@@ -185,6 +191,7 @@
+                     progress=1. if main_only else max(0.,min(1.,(perf_counter()-main_start)/max(until-main_start,1e-9)))
+                     margin=pressure(self.current,world)
+                     state=self.state(progress,margin)
++                    decoder.use_flights(self.current.plan)
+                     if self.method=="SA":
+                         order=mutate(self.current_order,self.rng,self.rng.randrange(5))
+                     else:
+--- a/td_synhgs/qhgalns.py
++++ b/td_synhgs/qhgalns.py
+@@ -6,6 +6,7 @@
+ 
+ from __future__ import annotations
+ 
++import math
+ import random
+ from copy import deepcopy
+ 
+@@ -57,15 +58,18 @@
+                     op = _choose(self.q, self.epsilon, self.rng)
+                     plan = _apply(self.current.plan, world, op, self.rng, stage.main_end, self.stats)
+                     trial = _evaluate(plan, world, speed, name, stage.main_end)
+-                    reward = self.current.result.cost - trial.result.cost
+-                    self.q[op] = .7*self.q[op] + .3*reward
+-                    if trial.result.feasible and (_rank_key(trial) < _rank_key(self.current)
+-                                                  or self.rng.random() < .05):
++                    # 不可行解的罚分约 1e6。若直接写入 Q 表，一次失败就会永久废掉该算子。
++                    reward = q_reward(self.current.result.cost, trial.result.cost, trial.result.feasible)
++                    self.q[op] = .8*self.q[op] + .2*reward
++                    delta = trial.result.cost - self.current.result.cost
++                    t0 = max(1e-6, .02*max(self.current.result.cost, 1e-6)/math.log(2))
++                    temp = t0 * (1e-3 ** min(1., self.step/500.))
++                    if trial.result.feasible and (delta <= 0 or self.rng.random() < math.exp(-delta/max(temp, 1e-9))):
+                         self.current = trial
+                     self.record.consider(plan, trial.result, stage.elapsed())
+                     self.step += 1
+-                    if self.step % 40 == 0:
+-                        self.epsilon = max(.02, self.epsilon*.9)
++                    if self.step % 50 == 0:
++                        self.epsilon = max(.05, self.epsilon*.95)
+             except DeadlineExceeded:
+                 pass
+             best = self.record.best
+@@ -84,27 +88,75 @@
+     return max(OPERATORS, key=lambda op: q_table[op])
+ 
+ 
+-def _apply(plan, world: World, op: str, rng: random.Random, deadline: float | None = None, stats: SearchStats | None = None):
+-    sequences = _sequences(plan)
+-    if op in {"remove_random", "remove_route"}:
+-        donors = [i for i, seq in enumerate(sequences) if seq]
+-        if donors:
+-            src = rng.choice(donors)
+-            index = rng.randrange(len(sequences[src])) if op == "remove_random" else len(sequences[src]) - 1
+-            cid = sequences[src].pop(index)
+-            dst = rng.randrange(len(sequences))
+-            at = rng.randrange(len(sequences[dst]) + 1)
+-            sequences[dst].insert(at, cid)
++def q_reward(current_cost: float, trial_cost: float, feasible: bool) -> float:
++    """相对改进，截断到 [-1, 1]。不可行解只记一次失败，不把罚分写进 Q 表。"""
++    if not feasible:
++        return -1.0
++    scale = max(abs(current_cost) * 0.05, 1e-6)
++    return max(-1.0, min(1.0, (current_cost - trial_cost) / scale))
++
++
++def _point(world: World, ident: int) -> tuple[float, float]:
++    if ident == 0:
++        return world.depot_xy
++    customer = world.customers[ident]
++    return customer.x, customer.y
++
++
++def _insertion_delta(world: World, seq: list[int], index: int, ident: int) -> float:
++    left = 0 if index == 0 else seq[index - 1]
++    right = 0 if index == len(seq) else seq[index]
++    ax, ay = _point(world, left)
++    bx, by = _point(world, right)
++    cx, cy = _point(world, ident)
++    return math.hypot(ax - cx, ay - cy) + math.hypot(cx - bx, cy - by) - math.hypot(ax - bx, ay - by)
++
++
++def _edit_sequences(sequences: list[list[int]], op: str, rng: random.Random, world: World) -> list[list[int]]:
++    """四个动作都是破坏后再修复。旧实现只搬一个客户，或只反转第一条路线。"""
++    sequences = [list(seq) for seq in sequences]
++    customers = [cid for seq in sequences for cid in seq]
++    if len(customers) < 2:
++        return sequences
++    count = max(1, min(len(customers) - 1, len(customers) // 8))
++    if op == "remove_route":
++        donors = [seq for seq in sequences if seq]
++        removed = list(rng.choice(donors))
++        if len(removed) == len(customers):
++            removed = rng.sample(customers, count)
++        greedy = True
+     elif op == "repair_nearest":
+-        for seq in sequences:
+-            if len(seq) >= 3:
+-                i, j = sorted(rng.sample(range(len(seq)), 2))
+-                seq[i:j] = list(reversed(seq[i:j]))
+-                break
++        anchor = rng.choice(customers)
++        removed = sorted(customers, key=lambda cid: math.hypot(*[a - b for a, b in zip(_point(world, cid), _point(world, anchor))]))[:count]
++        greedy = True
++    elif op == "repair_random":
++        removed = rng.sample(customers, count)
++        greedy = False
+     else:
+-        donors = [seq for seq in sequences if len(seq) >= 2]
+-        if donors:
+-            rng.shuffle(rng.choice(donors))
++        removed = rng.sample(customers, count)
++        greedy = True
++    pending = set(removed)
++    sequences = [[cid for cid in seq if cid not in pending] for seq in sequences]
++    order = list(dict.fromkeys(removed))
++    rng.shuffle(order)
++    for cid in order:
++        if not greedy:
++            dst = rng.randrange(len(sequences))
++            sequences[dst].insert(rng.randrange(len(sequences[dst]) + 1), cid)
++            continue
++        best = None
++        for route, seq in enumerate(sequences):
++            for index in range(len(seq) + 1):
++                delta = _insertion_delta(world, seq, index, cid)
++                if best is None or delta < best[0]:
++                    best = (delta, route, index)
++        _, route, index = best
++        sequences[route].insert(index, cid)
++    return sequences
++
++
++def _apply(plan, world: World, op: str, rng: random.Random, deadline: float | None = None, stats: SearchStats | None = None):
++    sequences = _edit_sequences(_sequences(plan), op, rng, world)
+     flat = [cid for seq in sequences for cid in seq]
+     if set(flat) != set(world.customers) or len(flat) != len(set(flat)):
+         return deepcopy(plan)
+--- a/run_algorithm_comparison.py
++++ b/run_algorithm_comparison.py
+@@ -45,9 +45,9 @@
+                 gate="Both sizes cheaper than previous HGS at T and 2T, at least 3/4 days at 2T; both sizes cheaper than no-splice and Fan-Q at 2T. Every row cold-certified.",
+                 extension="Development and holdout: extend all arms and all starts on a day to 4T if any arm fails repeated stability at 2T. Keep 2T as primary.",
+                 advantage="Per case at 2T: at least 9/10 cheaper paired day medians and positive mean paired percentage saving against each claimed rival.",
+-                physical="one nominal speed model, simulator and cold independent ledger for every arm",
++                physical="one nominal speed model, simulator and cold independent ledger for every arm; comparator insertion and relatedness use turn-feasible road meters on that network",
+                 wall_time="All arms return unused local time to native search under the original absolute deadline. The 8% reserve is an upper bound. SA has no permutation-refinement reserve.",
+-                adaptation="Fan: HG max 50x100 charged within 20% initial stage, partial population at time cap; original soft-window penalty replaced by current departure and recovery slack, no change to objective; phase/cooling based on wall time; H/10 estimated from proposals with 400 floor. Same 8% common escape/final air polish and 160-evaluation sortie intensifier. Permutation refinements included in native search time.",
++                adaptation="Fan: HG max 50x100 charged within 20% initial stage, partial population at time cap; original soft-window penalty replaced by current departure and recovery slack, no change to objective; phase/cooling based on wall time; H/10 estimated from proposals with 400 floor. Same 8% common escape/final air polish and 160-evaluation sortie intensifier. Permutation refinements included in native search time. Fan-Q, ALNS-AW and SA keep a flight when its customers and recovery host remain on one route.",
+                 uncertainty="seed-level paired relative savings; percentile paired bootstrap on ten held-out seeds only")
+ 
+ 
+--- a/check_retained_distributions.py
++++ b/check_retained_distributions.py
+@@ -12,6 +12,7 @@
+ from td_synhgs.fan_search import ComparisonSearch
+ from td_synhgs.formal import atomic_write, json_bytes
+ from td_synhgs.params import ROOT, load_params
++from td_synhgs.permutation import Decoder
+ 
+ 
+ OUT = ROOT/"outputs/retained_distributions"
+@@ -56,7 +57,16 @@
+     return records
+ 
+ 
++def require_retention_decoder():
++    if "keep_sorties" not in Decoder.__init__.__code__.co_varnames:
++        raise RuntimeError("Decoder does not accept flight retention")
++    probe = ComparisonSearch("Fan-Q", 0)
++    if not probe.keep_sorties or probe.distance != "road":
++        raise RuntimeError("Fan-Q is not using the aligned decoder")
++
++
+ if __name__=="__main__":
++    require_retention_decoder()
+     parser=argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("--register-only",action="store_true")
+     args=parser.parse_args()
+@@ -68,7 +78,7 @@
+     if files!=read(ROOT/"outputs/retained_comparison/registration.json")["files"]:
+         raise ValueError("Different retained-move candidate")
+     spec=dict(cases=CASES,arms=ARMS,rep=0,starts=starts,source=files,driver=digest(Path(__file__).read_bytes()),
+-              rule=RULE,comparison="Use three simultaneous arms per shift. Keep original Q as a separate comparator, even if it outperforms Q with flight retention. Record both time levels. One start cannot establish a shift median.")
++              rule=RULE,comparison="Use three simultaneous arms per shift. Fan-Q keeps flights whose customers and recovery host stay together; Q-original strips them and rebuilds. Record both time levels. One start cannot establish a shift median. The decoder must actually read keep_sorties.")
+     reg=OUT/"registration.json"
+     if reg.exists() and reg.read_bytes()!=json_bytes(spec):
+         raise ValueError("Different bounded study")
+--- /dev/null
++++ b/tests/test_comparator_alignment.py
+@@ -0,0 +1,102 @@
++"""对照解码器的航次保留、路网距离，以及旧 Q 表奖励尺度。"""
++from types import SimpleNamespace
++from random import Random
++
++from td_synhgs.construct import build_plan
++from td_synhgs.fan_search import ComparisonSearch
++from td_synhgs.hgs import _evaluate, _sequences
++from td_synhgs.permutation import Decoder, _flight_keys, _road_meters, retain_sorties
++from td_synhgs.qhgalns import OPERATORS, _edit_sequences, q_reward
++from td_synhgs.speeds import SpeedModel
++from run_inshift_experiment import make_world
++from td_synhgs.params import load_params
++
++
++def test_q_reward_ignores_penalty_scale():
++    assert q_reward(100.0, 90.0, True) == 1.0
++    assert q_reward(100.0, 100.0, True) == 0.0
++    assert q_reward(100.0, 110.0, True) == -1.0
++    assert q_reward(100.0, 100.0 + 1_000_000.0, False) == -1.0
++
++
++def test_legacy_operators_keep_every_customer():
++    customers = {i: SimpleNamespace(x=float(i), y=0.0) for i in range(1, 17)}
++    world = SimpleNamespace(customers=customers, depot_xy=(0.0, 0.0))
++    sequences = [list(range(1, 9)), list(range(9, 17))]
++    for op in OPERATORS:
++        edited = _edit_sequences(sequences, op, Random(7), world)
++        flat = [cid for seq in edited for cid in seq]
++        assert sorted(flat) == list(range(1, 17))
++        assert len(flat) == len(set(flat))
++
++
++def _flight_set(plan):
++    return {(tuple(flight.customers), route.stops[flight.recovery_index].customer_id)
++            for route in plan.trucks for flight in route.sorties
++            if 0 <= flight.recovery_index < len(route.stops)}
++
++
++def test_retention_follows_the_customers_and_road_distance_is_not_euclidean():
++    world = make_world("C101-50", 60, load_params())
++    speed = SpeedModel(world.params)
++    plan = None
++    rng = Random(60)
++    for _ in range(30):
++        trial = build_plan(world, "common", rng, peel=True)
++        if any(route.sorties for route in trial.trucks):
++            plan = trial
++            break
++    assert plan is not None
++    original = _flight_set(plan)
++    assert original
++    sequences = _sequences(plan)
++    kept = retain_sorties(plan, sequences, world, speed, None)
++    assert original <= _flight_set(kept)
++    assert sorted(kept.all_customers()) == sorted(plan.all_customers())
++
++    flight = next(item for route in plan.trucks for item in route.sorties)
++    host = plan.trucks[0]
++    for route in plan.trucks:
++        if flight in route.sorties:
++            host = route
++            break
++    host_id = host.stops[flight.recovery_index].customer_id
++    moved = [list(seq) for seq in sequences]
++    donor = next(i for i, seq in enumerate(moved) if set(flight.customers) <= set(seq))
++    receiver = next(i for i in range(len(moved)) if i != donor)
++    for cid in flight.customers:
++        moved[donor].remove(cid)
++        moved[receiver].append(cid)
++    stripped = retain_sorties(plan, moved, world, speed, None)
++    assert (tuple(flight.customers), host_id) not in _flight_set(stripped)
++    edited = [list(seq) for seq in sequences]
++    order = sorted(range(len(edited)), key=lambda i: len(edited[i]))
++    src, dst = order[-1], order[0]
++    moved_customer = edited[src].pop()
++    edited[dst].append(moved_customer)
++    local = retain_sorties(plan, edited, world, speed, None)
++    untouched = [key for key in _flight_keys(plan)
++                 if moved_customer not in key[1] and key[2] != moved_customer]
++    assert untouched
++    assert set(untouched) <= _flight_keys(local)
++
++    individual = _evaluate(plan, world, speed, "test", None)
++    plain = Decoder(world, individual, speed)
++    assert plain.keep_sorties is False and plain.distance == "euclidean"
++    assert plain.cache_key(plain.initial) == plain.initial
++    aligned = Decoder(world, individual, speed, keep_sorties=True, distance="road")
++    aligned._ensure_distance(None)
++    assert aligned._road_ready
++    road = _road_meters(world, None)
++    differed = False
++    for a, row in road.items():
++        for b, meters in row.items():
++            if a != b and meters < float("inf") and abs(meters - plain.d[a][b]) > 1.0:
++                differed = True
++                break
++        if differed:
++            break
++    assert differed
++    fan = ComparisonSearch("Fan-Q", 1)
++    assert fan.keep_sorties and fan.distance == "road"
++    assert _flight_keys(kept)
