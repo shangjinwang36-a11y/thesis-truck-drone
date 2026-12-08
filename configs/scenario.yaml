@@ -94,12 +94,12 @@ online:
   beam_k: 8
 
 offline:
-  # 本文离线方法是 IGP-SALNS（分时同步自适应大邻域搜索）。主体是 ALNS，多一步分时会合修复。
-  name: IGP-SALNS
+  # 本文离线方法是 AMA-LNS（自适应模因大邻域算法）。种群与 TD-SynHGS 相同，仍是下面的 μ、λ。
+  name: AMA-LNS
   time_limit_s:
     customers_50: 180
     customers_100: 600
-  # 对照臂 TD-SynHGS 的种群。IGP-SALNS 不用 μ、λ，它走 ALNS 的权重和模拟退火。
+  # TD-SynHGS 与 AMA-LNS 共用这一对种群规模。差别在子代来自交叉还是大邻域，以及这个比例怎么更新。
   mu: 6
   lambda: 8
   formal_seeds: 10

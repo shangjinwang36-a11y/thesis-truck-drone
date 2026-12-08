@@ -74,17 +74,5 @@ class IgpSalns(ComparisonSearch):
         self.sync_kept = 0
 
     def synchronize(self, candidate, order, world, speed, deadline):
-        if candidate is None or not getattr(candidate.result, "feasible", False):
-            return candidate, order
-        trial = best_synchronized(candidate.plan, candidate.result, world, speed, deadline, self.rng)
-        if trial is None:
-            return candidate, order
-        repaired = _evaluate(trial, world, speed, self.method, deadline)
-        self.sync_trials += 1
-        if not repaired.result.feasible or not _rank_key(repaired) < _rank_key(candidate):
-            return candidate, order
-        new_order = tuple(cid for seq in _sequences(repaired.plan) for cid in seq)
-        if len(new_order) != len(set(new_order)) or len(new_order) != len(order):
-            return candidate, order
-        self.sync_kept += 1
-        return repaired, new_order
+        """会合开约已在父类里，对各臂开放。这里不再单独加一层。"""
+        return super().synchronize(candidate, order, world, speed, deadline)

@@ -2,7 +2,7 @@
 from random import Random
 
 from td_synhgs.construct import build_plan
-from td_synhgs.igp_salns import IgpSalns
+from td_synhgs.ama_lns import AmaLns
 from td_synhgs.fan_search import ComparisonSearch
 from td_synhgs.hgs import _from_sequences, _sequences
 from td_synhgs.params import load_params
@@ -54,13 +54,16 @@ def test_education_budget_is_the_td_schedule_not_a_longer_comparator_step():
 def test_shared_flags_default_on_and_q_original_only_drops_retention():
     host = world()
     td = RoadHGSSearch(host, 1)
-    paper = IgpSalns(host, 1)
+    paper = AmaLns(host, 1)
     fan = ComparisonSearch("Fan-Q", 1)
     plain = ComparisonSearch("ALNS-AW", 1)
     sa = ComparisonSearch("SA", 1)
     for solver in (td, paper, fan, plain, sa):
         layer = solver.shared_layer()
-        assert layer == dict(retain=True, road_insertion=True, joint_rebuild=True, structural_restart=True)
+        assert layer == dict(
+            retain=True, road_insertion=True, joint_rebuild=True,
+            structural_restart=True, rendezvous=True,
+        )
     fan.keep_sorties = False
     assert fan.shared_layer()["retain"] is False
     assert fan.shared_layer()["joint_rebuild"] is True

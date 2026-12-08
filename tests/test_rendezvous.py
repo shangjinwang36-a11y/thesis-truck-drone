@@ -27,20 +27,19 @@ def test_the_same_feasible_contract_saves_more_labor_while_the_truck_is_slow():
     assert early > late
 
 
-def test_paper_method_is_alns_plus_igp_synchronization():
+def test_rendezvous_is_shared_and_the_paper_method_is_the_memetic_loop():
     host = make_world("C101-50", 60, load_params())
-    from td_synhgs.igp_salns import IgpSalns
+    from td_synhgs.ama_lns import AmaLns
 
-    assert host.params.offline_name == "IGP-SALNS"
-    paper = IgpSalns(host, 1, method_name=host.params.offline_name)
+    assert host.params.offline_name == "AMA-LNS"
+    paper = AmaLns(host, 1, method_name=host.params.offline_name)
     plain = ComparisonSearch("ALNS-AW", 1)
     fan = ComparisonSearch("Fan-Q", 1)
-    assert paper.method == "IGP-SALNS"
-    assert paper.weight_adaptive is True
-    assert fan.weight_adaptive is False
-    assert plain.weight_adaptive is True
-    same = object()
-    assert plain.synchronize(same, (1,), host, None, None) == (same, (1,))
-    assert paper.shared_layer()["retain"] is True
-    assert not isinstance(paper, RoadHGSSearch)
+    hgs = RoadHGSSearch(host, 1)
+    assert paper.method == "AMA-LNS"
+    assert paper.meme_rate == 0.5
+    assert paper.mu == 6 and paper.lam == 8
+    for solver in (paper, plain, fan, hgs):
+        assert solver.shared_layer()["rendezvous"] is True
+    assert not isinstance(paper, ComparisonSearch)
     assert td_synhgs is not None

@@ -25,6 +25,7 @@ class ComparisonSearch:
         self.method,self.start=method,start
         # 经典 ALNS 用权重，Fan-Q 用 Q 表。显示名可以改，选择器在这里定死。
         self.weight_adaptive = method == "ALNS-AW"
+        self.use_rendezvous = True
         # 共用层默认打开：航次保留、路网米、联合重建、结构重启。
         # Q-original 只在求解器造好之后把保留关掉，并写进协议。
         self.keep_sorties=True
@@ -50,8 +51,20 @@ class ComparisonSearch:
         return (int(progress>=.30)+int(progress>=.70),recent,int(margin>.005)+int(margin>.05))
 
     def synchronize(self, candidate, order, world, speed, deadline):
-        """主流 ALNS 不做会合修复。子类在解码之后插入自己的那一步。"""
-        return candidate, order
+        """共用的分时会合开约。各对照臂默认都走。更好才替换候选。"""
+        if not self.use_rendezvous or candidate is None or not candidate.result.feasible:
+            return candidate, order
+        from .rendezvous import apply_rendezvous
+        trial = apply_rendezvous(candidate.plan, candidate.result, world, speed, deadline, self.rng)
+        if trial is None:
+            return candidate, order
+        repaired = _evaluate(trial, world, speed, self.method, deadline)
+        if not repaired.result.feasible or not _rank_key(repaired) < _rank_key(candidate):
+            return candidate, order
+        new_order = tuple(cid for seq in _sequences(repaired.plan) for cid in seq)
+        if len(new_order) != len(set(new_order)) or len(new_order) != len(order):
+            return candidate, order
+        return repaired, new_order
 
     def action(self,state,progress):
         if self.weight_adaptive:
@@ -127,6 +140,7 @@ class ComparisonSearch:
             road_insertion=self.distance=="road",
             joint_rebuild=bool(self.use_joint),
             structural_restart=bool(self.use_restart),
+            rendezvous=bool(self.use_rendezvous),
         )
 
     def restart(self,decoder,state,progress,until):

@@ -48,6 +48,7 @@ class RoadHGSSearch:
         self.use_joint = True
         self.use_restart = True
         self.refine_departures = True
+        self.use_rendezvous = True
         self.educate_incumbent = True
         self.refresh_population = True
         self.ground_education = True
@@ -59,6 +60,7 @@ class RoadHGSSearch:
             road_insertion=self.distance == "road",
             joint_rebuild=bool(self.use_joint) and self.educate_incumbent is not None and bool(self.ground_education),
             structural_restart=bool(self.use_restart) and self.refresh_population is not None,
+            rendezvous=bool(self.use_rendezvous),
         )
 
     def advance(self, world, seconds):
@@ -128,6 +130,19 @@ class RoadHGSSearch:
             self.population.append(anchor)
             self.orders.append(tuple(self.decoder.initial))
 
+    def _with_rendezvous(self, ind, world, speed, deadline):
+        """共用会合开约。更好才替换这个子代。对照臂和本文方法都走这里。"""
+        if not self.use_rendezvous or ind is None or not ind.result.feasible:
+            return ind
+        from .rendezvous import apply_rendezvous
+        trial = apply_rendezvous(ind.plan, ind.result, world, speed, deadline, self.rng)
+        if trial is None:
+            return ind
+        repaired = _evaluate(trial, world, speed, self.method, deadline)
+        if repaired.result.feasible and _rank_key(repaired) < _rank_key(ind):
+            return repaired
+        return ind
+
     def _pick_index(self, fitness):
         group = [self.rng.randrange(len(self.population)) for _ in range(min(3, len(self.population)))]
         return min(group, key=lambda index: fitness[id(self.population[index])])
@@ -175,10 +190,14 @@ class RoadHGSSearch:
             order = tuple(order)
             child_evals = elite_evaluations() if elite_child else evals
             ind = self.decoder.decode(order, deadline, max_evals=child_evals)
+            ind = self._with_rendezvous(ind, world, stage.speed, deadline)
             if _rank_key(ind) < _rank_key(self.population[first]) and _rank_key(ind) < _rank_key(self.population[second]):
                 _extra, longer = education_budget(self.stagnant, True)
                 if longer > child_evals:
-                    ind = self.decoder.decode(order, deadline, max_evals=longer)
+                    ind = self._with_rendezvous(
+                        self.decoder.decode(order, deadline, max_evals=longer),
+                        world, stage.speed, deadline,
+                    )
             children.append(ind)
             child_orders.append(order)
             self.crossovers += 1

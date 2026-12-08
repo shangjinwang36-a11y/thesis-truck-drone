@@ -98,6 +98,53 @@ def _road(table, left: int, right: int) -> float:
     return table.get(left, {}).get(right, float("inf"))
 
 
+def apply_rendezvous(plan, result, world, speed, deadline, rng):
+    """共用的分时会合开约。返回新计划，或没有正价值契约时返回 None。
+
+    这是一个算子，不是算法。TD-SynHGS、ALNS-AW、Fan-Q 和本文方法都可以调用。
+    调用方只用仿真结果决定收不收。
+    """
+    from .construct import _peel_at
+    from .shared_search import road_meters
+
+    if result is None or not result.feasible:
+        return None
+    meters = road_meters(world, deadline)
+    depart = _departures(result)
+    chosen = None
+    for truck in plan.trucks:
+        stops = truck.stops
+        for index, stop in enumerate(stops):
+            if not stop.ground:
+                continue
+            mass = world.mass(stop.customer_id)
+            if mass > world.params.drone_kg + 1e-9:
+                continue
+            prev = 0 if index == 0 else stops[index - 1].customer_id
+            nxt = 0 if index + 1 == len(stops) else stops[index + 1].customer_id
+            detour = (
+                _road(meters, prev, stop.customer_id)
+                + _road(meters, stop.customer_id, nxt)
+                - _road(meters, prev, nxt)
+            )
+            when = 0.0 if index == 0 else depart.get((truck.truck_id, prev), 0.0)
+            rec = index + 1
+            if rec >= len(stops) or not stops[rec].ground:
+                continue
+            recovery = stops[rec].customer_id
+            gap = _road(meters, prev, recovery)
+            drone = _straight(world, prev, stop.customer_id) + _straight(world, stop.customer_id, recovery)
+            value = open_contract_value(detour, gap, drone, when, speed, world.params, mass)
+            if value is None or value <= 0.0:
+                continue
+            if chosen is None or value > chosen[0]:
+                chosen = (value, truck, index, rec)
+    if chosen is None:
+        return None
+    _value, truck, index, rec = chosen
+    return _peel_at(plan, truck, index, world, speed, deadline, recovery_index=rec, rng=rng)
+
+
 def _departures(result) -> dict:
     found = {}
     for trace in result.traces:
