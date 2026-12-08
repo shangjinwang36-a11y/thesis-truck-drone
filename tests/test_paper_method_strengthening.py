@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from td_synhgs.deadline import DeadlineExceeded, arm_wall, check_deadline, disarm_wall
+from td_synhgs.deadline import DeadlineExceeded, active_limit, arm_wall, check_deadline, disarm_wall
 from td_synhgs.margins import assess_safety
 from td_synhgs.online import (
     Instruction,
@@ -701,3 +701,90 @@ def test_search_uses_the_beam_reserve_when_nothing_feasible_was_found(monkeypatc
     assert elapsed < 2.6
     assert instr.note == "已到在线时限"
     assert instr.result is None or not instr.result.feasible
+
+
+def test_last_phase_of_a_one_second_call_scores_until_the_wall(monkeypatch):
+    """1 秒最后一拍已经开始的评分要用到硬墙。停在阶段截止加 0.10 秒时，同一修复会有一半变成「已到在线时限」。"""
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    repaired = _window_plan()
+    repaired.trucks[0].waits[0] = 30.0
+    repaired._tag = "repaired"
+    bad = _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+    good = _ranked_result(True, 1413.7393, [{"U": 80.0, "r": 20.0, "sigma": 30.0}])
+
+    def fake_iter(plan, source, world, events, t_now, speed, until, kinds=None, path_deadline=None):
+        del source, world, events, t_now, speed, path_deadline
+        allowed = set(kinds) if kinds is not None else set()
+        if allowed == {"move_recovery"} and getattr(plan, "_tag", "") == "origin":
+            yield ("move_recovery", repaired, "改约接机点")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args
+        if getattr(plan, "_tag", "") != "repaired":
+            return bad
+        wall = active_limit()
+        deadline = kwargs.get("deadline")
+        if wall is None or deadline is None or deadline < wall - 0.02:
+            raise DeadlineExceeded()
+        return good
+
+    def fake_beam(*args, **kwargs):
+        del args, kwargs
+        return Instruction("infeasible", "本文在线方法-束搜索", origin, None, 0.0, "没有更好的束搜索方案")
+
+    monkeypatch.setattr("td_synhgs.online._iter_local_repairs", fake_iter)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    for _ in range(8):
+        instr = paper_policy(origin, world, (), 0.0, 1.0)
+        assert instr.result is not None and instr.result.feasible
+        assert instr.plan is repaired
+        assert instr.result.cost == pytest.approx(1413.7393)
+        assert "已到在线时限" not in (instr.note or "")
+
+
+def test_five_second_tail_finishes_a_repair_short_slices_keep_aborting(monkeypatch):
+    """需要一段连续时间的改约，3 秒的短拍做不完；5 秒对齐 3 秒之后要用整段尾部把它做完。"""
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    repaired = _window_plan()
+    repaired.trucks[0].waits[0] = 45.0
+    repaired._tag = "repaired"
+    bad = _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+    good = _ranked_result(True, 1181.7334, [{"U": 80.0, "r": 20.0, "sigma": 30.0}])
+
+    def fake_iter(plan, source, world, events, t_now, speed, until, kinds=None, path_deadline=None):
+        del source, world, events, t_now, speed, until
+        allowed = set(kinds) if kinds is not None else set()
+        if "move_recovery" not in allowed or getattr(plan, "_tag", "") != "origin":
+            return
+        horizon = time.perf_counter() if path_deadline is None else path_deadline
+        # 一拍最长 0.9 秒。短拍里的改约截止不会比这更远；整段尾部的改约截止在 4 秒外。
+        if horizon - time.perf_counter() <= 1.2:
+            return
+        yield ("move_recovery", repaired, "改约接机点")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args, kwargs
+        if getattr(plan, "_tag", "") == "repaired":
+            return good
+        return bad
+
+    def fake_beam(*args, **kwargs):
+        del args, kwargs
+        return Instruction("infeasible", "本文在线方法-束搜索", origin, None, 0.0, "没有更好的束搜索方案")
+
+    monkeypatch.setattr("td_synhgs.online._iter_local_repairs", fake_iter)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    short = paper_policy(origin, world, (), 0.0, 3.0)
+    long = paper_policy(origin, world, (), 0.0, 5.0)
+    assert short.result is None or not short.result.feasible
+    assert "没有可行修复" in (short.note or "") or "已到在线时限" in (short.note or "")
+    assert long.result is not None and long.result.feasible
+    assert long.plan is repaired
+    assert long.result.cost == pytest.approx(1181.7334)
+    assert long.elapsed_s < 1.0
