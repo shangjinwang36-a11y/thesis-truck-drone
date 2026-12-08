@@ -94,12 +94,12 @@ online:
   beam_k: 8
 
 offline:
-  # 本文离线方法是 TD-RCF（会合契约融合）。TD-SynHGS 只作对照，仍用下面的 μ、λ。
-  name: TD-RCF
+  # 本文离线方法是 IGP-SALNS（分时同步自适应大邻域搜索）。主体是 ALNS，多一步分时会合修复。
+  name: IGP-SALNS
   time_limit_s:
     customers_50: 180
     customers_100: 600
-  # 对照臂 TD-SynHGS 的种群。TD-RCF 不用 μ、λ。
+  # 对照臂 TD-SynHGS 的种群。IGP-SALNS 不用 μ、λ，它走 ALNS 的权重和模拟退火。
   mu: 6
   lambda: 8
   formal_seeds: 10

@@ -23,6 +23,8 @@ class ComparisonSearch:
         if method not in ("Fan-Q","ALNS-AW","SA"):
             raise ValueError(method)
         self.method,self.start=method,start
+        # 经典 ALNS 用权重，Fan-Q 用 Q 表。显示名可以改，选择器在这里定死。
+        self.weight_adaptive = method == "ALNS-AW"
         # 共用层默认打开：航次保留、路网米、联合重建、结构重启。
         # Q-original 只在求解器造好之后把保留关掉，并写进协议。
         self.keep_sorties=True
@@ -47,8 +49,12 @@ class ComparisonSearch:
         recent=2 if any(new for _,new in self.history) else int(any(ok for ok,_ in self.history))
         return (int(progress>=.30)+int(progress>=.70),recent,int(margin>.005)+int(margin>.05))
 
+    def synchronize(self, candidate, order, world, speed, deadline):
+        """主流 ALNS 不做会合修复。子类在解码之后插入自己的那一步。"""
+        return candidate, order
+
     def action(self,state,progress):
-        if self.method=="ALNS-AW":
+        if self.weight_adaptive:
             return self.rng.choices(range(12),self.weights)[0]
         q=self.table.setdefault(state,[.05]*12)
         if self.rng.random()<.30-.20*progress:
@@ -57,7 +63,7 @@ class ComparisonSearch:
         return self.rng.choice([i for i,v in enumerate(q) if v==best])
 
     def update(self,state,action,next_state,reward):
-        if self.method=="ALNS-AW":
+        if self.weight_adaptive:
             self.weights[action]=.82*self.weights[action]+.18*max(.05,1+reward)
         else:
             values=self.table.setdefault(state,[.05]*12)
@@ -225,6 +231,7 @@ class ComparisonSearch:
                         decoder.refresh_urgency(self.current)
                         order=decoder.move(self.current_order,action,state[0],self.rng,until)
                     candidate=decoder.decode(order,until)
+                    candidate, order = self.synchronize(candidate, order, world, stage.speed, until)
                     delta=candidate.result.cost-self.current.result.cost
                     temp=(t0*(.02/t0)**progress if self.method=="SA" else t0*1e-4**progress)
                     if last_restart is not None:

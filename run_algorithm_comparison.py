@@ -14,7 +14,7 @@ from run_inshift_experiment import make_world
 from td_synhgs.construct import aerial_count, build_plan
 from td_synhgs.fan_search import ComparisonSearch
 from td_synhgs.formal import atomic_write, json_bytes
-from td_synhgs.rendezvous import RendezvousFusion
+from td_synhgs.igp_salns import IgpSalns
 from td_synhgs.coupled_pulse import CoupledPulseSearch
 from td_synhgs.hgs import HGSSearch
 from td_synhgs.road_hgs import RoadHGSSearch
@@ -40,7 +40,7 @@ def protocol(phase,workers):
            ROOT/"run_inshift_experiment.py",ROOT/"audit_frozen_shifts.py",ROOT/"certify_comparison.py"]
     return dict(phase=phase,workers=workers,cases=cases,
                 days=list(HELD if hold else (0,1)),starts=2 if phase=="screen" else 5,
-                arms=["TD-RCF","TD-SynHGS",*BENCHMARKS] if hold else ["TD-RCF",*HGS,*BENCHMARKS],
+                arms=["IGP-SALNS","TD-SynHGS",*BENCHMARKS] if hold else ["IGP-SALNS",*HGS,*BENCHMARKS],
                 base_seconds={c:(180 if c.endswith("-50") else 600)/(4 if phase=="screen" else 1) for c in cases},
                 tiers=[1,2],files={str(p.relative_to(ROOT)):digest(p.read_bytes()) for p in paths},
                 planned_holdout_seeds=list(HELD),primary="median raw whole-shift cost over paired starts",
@@ -49,7 +49,7 @@ def protocol(phase,workers):
                 advantage="Per case at 2T: at least 9/10 cheaper paired day medians and positive mean paired percentage saving against each claimed rival.",
                 physical="one nominal speed model, simulator and cold independent ledger for every arm; shared road-meter insertion and relatedness on that network for every arm",
                 wall_time="All arms return unused local time to native search under the original absolute deadline. The 8% reserve is an upper bound. SA has no permutation-refinement reserve.",
-                adaptation="Paper method is TD-RCF (rendezvous-contract fusion). A contract names one light customer and a later stop of the same truck. It is opened only when drone flight time fits inside the truck's period-dependent travel time to that stop. Extend adds another customer within 4 kg while recovery slack remains. Dissolve returns a tight free-flow sortie to the truck. Commit only after full simulation improves the shift. TD-SynHGS keeps its population. Fan-Q keeps its Q-table. Q-original drops sortie retention only. Shared peel, append, rebind, joint rebuild and structural restart stay available to every arm.",
+                adaptation="Paper method is IGP-SALNS: the mainstream ALNS-AW loop (12 shared destroy/repair moves, adaptive weights, simulated annealing) plus one synchronization repair. After each decode, the repair opens the single best sortie whose drone flight fits the truck's IGP travel time to a later stop of the same truck. ALNS-AW leaves that hook empty. Fan-Q keeps its Q-table. Q-original is Fan-Q with sortie retention off. TD-SynHGS keeps mu=6 lambda=8.",
                 uncertainty="seed-level paired relative savings; percentile paired bootstrap on ten held-out seeds only")
 
 
@@ -98,8 +98,8 @@ def run_job(job,arm,base,start_hash,tiers=(1,2),extendible=True):
         clear_route_cache()
         begin=perf_counter()
         if solver is None:
-            if arm in ("TD-RCF", "TD-ARF"):
-                solver=RendezvousFusion(w,seed,start=p)
+            if arm == "IGP-SALNS":
+                solver=IgpSalns(w,seed,start=p)
             elif arm == "TD-CPS":
                 solver=CoupledPulseSearch(w,seed,start=p)
             elif arm in ("TD-SynHGS","HGS-fragment-only","HGS-no-splice","HGS-no-window-rebuild","HGS-no-launch-refinement","HGS-no-regret","HGS-no-seed-order","HGS-no-pair-education","HGS-unranked-pairs","HGS-no-shift-split","HGS-no-ground-education","HGS-no-immigration","HGS-no-route-merge","HGS-no-ground-air-exchange","HGS-pair-only"):
@@ -160,7 +160,8 @@ def run_job(job,arm,base,start_hash,tiers=(1,2),extendible=True):
                       "splice_trials","splice_constructed","splice_feasible",
                       "splice_beats_parents","splice_records","decodes","steps","hg_decodes","hg_children",
                       "restart_count","refinements","pair_trials","pair_passes","pair_gain","overtime_seeds_changed","ground_gain",
-                      "window_trials","window_gain","launch_trials","launch_gain","immigrant_attempts","immigrants_kept","immigrant_records","merged_members","exchange_gain"):
+                      "window_trials","window_gain","launch_trials","launch_gain","immigrant_attempts","immigrants_kept","immigrant_records","merged_members","exchange_gain",
+                      "sync_trials","sync_kept"):
             if hasattr(solver,field):
                 row[field]=getattr(solver,field)
         if hasattr(solver,"actions"):

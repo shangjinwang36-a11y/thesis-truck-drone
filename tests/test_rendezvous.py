@@ -2,7 +2,7 @@
 from td_synhgs.fan_search import ComparisonSearch
 from td_synhgs.hgs import td_synhgs
 from td_synhgs.params import load_params
-from td_synhgs.rendezvous import RendezvousFusion, open_contract_value
+from td_synhgs.rendezvous import open_contract_value
 from td_synhgs.road_hgs import RoadHGSSearch
 from td_synhgs.speeds import SpeedModel
 from run_inshift_experiment import make_world
@@ -27,14 +27,20 @@ def test_the_same_feasible_contract_saves_more_labor_while_the_truck_is_slow():
     assert early > late
 
 
-def test_paper_method_is_rendezvous_contract_fusion():
+def test_paper_method_is_alns_plus_igp_synchronization():
     host = make_world("C101-50", 60, load_params())
-    assert host.params.offline_name == "TD-RCF"
-    paper = RendezvousFusion(host, 1, method_name=host.params.offline_name)
-    assert paper.method == "TD-RCF"
-    assert paper.shared_layer() == dict(
-        retain=True, road_insertion=True, joint_rebuild=True, structural_restart=True,
-    )
+    from td_synhgs.igp_salns import IgpSalns
+
+    assert host.params.offline_name == "IGP-SALNS"
+    paper = IgpSalns(host, 1, method_name=host.params.offline_name)
+    plain = ComparisonSearch("ALNS-AW", 1)
+    fan = ComparisonSearch("Fan-Q", 1)
+    assert paper.method == "IGP-SALNS"
+    assert paper.weight_adaptive is True
+    assert fan.weight_adaptive is False
+    assert plain.weight_adaptive is True
+    same = object()
+    assert plain.synchronize(same, (1,), host, None, None) == (same, (1,))
+    assert paper.shared_layer()["retain"] is True
     assert not isinstance(paper, RoadHGSSearch)
-    assert not isinstance(paper, ComparisonSearch)
     assert td_synhgs is not None
