@@ -1,4 +1,4 @@
-"""KCF：动证书融合。本文的离线方法。
+"""KCF：动证书融合。已被撤下，不再是本文方法。
 
 动证书是 Basch、Guibas、Hershberger 1999 年的 kinetic data structure：
 给每个正在成立的关系一张证书，算出它失效的时刻，放进事件队列，

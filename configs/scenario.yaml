@@ -94,8 +94,8 @@ online:
   beam_k: 8
 
 offline:
-  # 本文离线方法是 KCF（动证书融合）。下面的 μ、λ 只给对照 TD-SynHGS。
-  name: KCF
+  # 本文离线方法是 XALNS（精确覆盖自适应大邻域）。下面的 μ、λ 只给对照 TD-SynHGS。
+  name: XALNS
   time_limit_s:
     customers_50: 180
     customers_100: 600
