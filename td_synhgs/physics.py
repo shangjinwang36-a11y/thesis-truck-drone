@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
+from .deadline import DeadlineExceeded, active_limit
 from .params import Params
 
 
@@ -74,7 +76,10 @@ def igp_travel_time(depart_s: float, distance_m: float, speed_at) -> float:
     remaining = distance_m
     t = depart_s
     elapsed = 0.0
+    limit = active_limit()
     for _ in range(100000):
+        if limit is not None and time.perf_counter() >= limit:
+            raise DeadlineExceeded()
         change = speed_at(t)
         v = change.speed_mps
         if v <= 1e-12:

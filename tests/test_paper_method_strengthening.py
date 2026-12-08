@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from td_synhgs.deadline import DeadlineExceeded
+from td_synhgs.deadline import DeadlineExceeded, arm_wall, check_deadline, disarm_wall
 from td_synhgs.margins import assess_safety
 from td_synhgs.online import (
     Instruction,
@@ -458,3 +458,116 @@ def test_relaunch_deadline_does_not_skip_recovery(monkeypatch):
     layer1(plan, world, (), 0.0, 1.0, compose=False)
     assert "launch" in calls
     assert "apply" in calls
+
+
+def test_longer_budget_keeps_the_short_budget_repair(monkeypatch):
+    """5 秒的第一拍不得比 1 秒更长，否则会错过较短预算已经找到的改约。"""
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    repaired = _window_plan()
+    repaired.trucks[0].waits[0] = 30.0
+    repaired._tag = "repaired"
+    bad = _ranked_result(False, 1_000_000.0, [{"U": 0.0, "r": 20.0, "sigma": 30.0}])
+    good = _ranked_result(True, 523.44, [{"U": 80.0, "r": 20.0, "sigma": 30.0}])
+    marks: list[float] = []
+
+    def fake_iter(plan, source, world, events, t_now, speed, until, kinds=None, path_deadline=None):
+        del source, world, events, t_now, speed, path_deadline
+        allowed = set(kinds) if kinds is not None else {"wait"}
+        if allowed == {"wait"}:
+            marks.append(until - time.perf_counter())
+            return
+            yield
+        if "move_recovery" in allowed and getattr(plan, "_tag", "") == "origin":
+            yield ("move_recovery", repaired, "改约接机点")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args, kwargs
+        if getattr(plan, "_tag", "") == "repaired":
+            return good
+        return bad
+
+    def fake_beam(*args, **kwargs):
+        del args, kwargs
+        return Instruction("infeasible", "本文在线方法-束搜索", origin, None, 0.0, "没有更好的束搜索方案")
+
+    monkeypatch.setattr("td_synhgs.online._iter_local_repairs", fake_iter)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    monkeypatch.setattr("td_synhgs.online.beam_search", fake_beam)
+    short = paper_policy(origin, world, (), 0.0, 1.0)
+    short_wait = marks[0]
+    marks.clear()
+    long = paper_policy(origin, world, (), 0.0, 5.0)
+    assert short.result is not None and short.result.feasible
+    assert long.result is not None and long.result.feasible
+    assert short.plan is repaired and long.plan is repaired
+    assert long.result.cost <= short.result.cost + 1e-6
+    assert "没有可行修复" not in (long.note or "")
+    # 1 秒搜索窗口 0.9 秒，等待阶段约占 0.27 秒。5 秒若按总预算放大，会变成约 1.35 秒。
+    assert 0.15 < short_wait < 0.45
+    assert 0.15 < marks[0] < 0.45
+    assert short.elapsed_s < 0.5
+    assert long.elapsed_s < 0.5
+
+
+def test_overrun_keeps_best_and_stops_at_the_wall(monkeypatch):
+    """当前动作撞上墙钟时，停掉这一动作并交回已经找到的可行修复。"""
+    world = _world()
+    origin = _window_plan()
+    origin._tag = "origin"
+    found = _window_plan()
+    found.trucks[0].waits[0] = 60.0
+    found._tag = "found"
+
+    def fake_layer1(plan, *args, **kwargs):
+        del plan, args, kwargs
+        return Instruction("wait", "本文在线方法-第一层", found, _fake_result(True, 12.0), 0.01, "本站等待")
+
+    def fake_improve(*args, **kwargs):
+        del args, kwargs
+        started = time.perf_counter()
+        while time.perf_counter() - started < 2.0:
+            check_deadline(None)
+        raise AssertionError("墙钟没有截住后续动作")
+
+    def fake_simulate(plan, *args, **kwargs):
+        del args, kwargs
+        if getattr(plan, "_tag", "") == "found":
+            return _fake_result(True, 12.0)
+        return _fake_result(False, 1_000_000.0)
+
+    monkeypatch.setattr("td_synhgs.online.layer1", fake_layer1)
+    monkeypatch.setattr("td_synhgs.online._improve_incumbent", fake_improve)
+    monkeypatch.setattr("td_synhgs.online.simulate", fake_simulate)
+    started = time.perf_counter()
+    instr = paper_policy(origin, world, (), 0.0, 0.25)
+    assert time.perf_counter() - started < 0.6
+    assert instr.plan is found
+    assert instr.result is not None and instr.result.feasible
+    assert instr.result.cost == pytest.approx(12.0)
+    assert instr.kind != "infeasible"
+    assert "没有可行修复" not in (instr.note or "")
+
+
+def test_armed_wall_stops_a_stalling_travel_time():
+    """分段行程时间在墙钟武装后不能把 10 万步跑完。"""
+    from td_synhgs.physics import SpeedChange, igp_travel_time
+
+    previous = arm_wall(time.perf_counter() + 0.05)
+    calls = {"n": 0}
+
+    def stall(t):
+        calls["n"] += 1
+        if calls["n"] % 200 == 0:
+            time.sleep(0.01)
+        return SpeedChange(0.001, t + 1e-9)
+
+    try:
+        started = time.perf_counter()
+        with pytest.raises(DeadlineExceeded):
+            igp_travel_time(0.0, 10_000.0, stall)
+        assert time.perf_counter() - started < 0.4
+        assert calls["n"] < 100_000
+    finally:
+        disarm_wall(previous)
