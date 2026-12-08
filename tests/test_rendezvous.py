@@ -27,19 +27,20 @@ def test_the_same_feasible_contract_saves_more_labor_while_the_truck_is_slow():
     assert early > late
 
 
-def test_rendezvous_is_shared_and_the_paper_method_is_the_memetic_loop():
+def test_rendezvous_stays_shared_while_the_paper_method_is_the_arc_gene():
     host = make_world("C101-50", 60, load_params())
-    from td_synhgs.ama_lns import AmaLns
+    from td_synhgs.arc_gene import ArcGene, ArcGeneGA, keep_legal
 
-    assert host.params.offline_name == "AMA-LNS"
-    paper = AmaLns(host, 1, method_name=host.params.offline_name)
+    assert host.params.offline_name == "ARG-GA"
+    paper = ArcGeneGA(host, 1, method_name=host.params.offline_name)
     plain = ComparisonSearch("ALNS-AW", 1)
-    fan = ComparisonSearch("Fan-Q", 1)
     hgs = RoadHGSSearch(host, 1)
-    assert paper.method == "AMA-LNS"
-    assert paper.meme_rate == 0.5
+    assert paper.method == "ARG-GA"
     assert paper.mu == 6 and paper.lam == 8
-    for solver in (paper, plain, fan, hgs):
-        assert solver.shared_layer()["rendezvous"] is True
-    assert not isinstance(paper, ComparisonSearch)
+    assert plain.shared_layer()["rendezvous"] is True
+    assert hgs.shared_layer()["rendezvous"] is True
+    customers = list(host.customers)
+    routes = (tuple(customers[:8]), tuple(customers[8:16]))
+    split = ArcGene((customers[7],), customers[6], customers[10], 0.5, 0)
+    assert keep_legal((split,), routes, host, SpeedModel(host.params), {0: {0: 0.0}}) == ()
     assert td_synhgs is not None

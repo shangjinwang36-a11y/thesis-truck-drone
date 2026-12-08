@@ -1,6 +1,6 @@
 """评价、巨路径交叉和变异。
 
-本文离线方法是 ama_lns.AmaLns（AMA-LNS，自适应模因大邻域算法）。
+本文离线方法是 arc_gene.ArcGeneGA（ARG-GA，同车弧上遗传算法）。
 TD-SynHGS 的种群核在 road_hgs，只作对照，种群是场景里的 μ=6、λ=8。
 """
 
@@ -44,8 +44,8 @@ def td_synhgs(
         from .road_hgs import RoadHGSSearch
         solver = RoadHGSSearch(world, seed, mu=mu, lam=lam, method_name=name)
         return solver.advance(world, time_limit_s)
-    from .ama_lns import AmaLns
-    return AmaLns(world, seed, mu=mu, lam=lam, method_name=name).advance(world, time_limit_s)
+    from .arc_gene import ArcGeneGA
+    return ArcGeneGA(world, seed, mu=mu, lam=lam, method_name=name).advance(world, time_limit_s)
 
 
 def _evaluate(plan: Plan, world: World, speed: SpeedModel, name: str, deadline: float | None = None) -> Individual:

@@ -52,6 +52,22 @@ def truck_seconds(distance_m: float, depart_s: float, speed: SpeedModel) -> floa
     )
 
 
+def igp_rendezvous_holds(
+    gap_m: float,
+    drone_m: float,
+    depart_s: float,
+    speed: SpeedModel,
+    params,
+    deliveries: int = 1,
+) -> bool:
+    """无人机能否在卡车按 IGP 开到本车接机点之前赶到。慢时段同一段路更容易成立。"""
+    if gap_m <= 1.0 or drone_m < 0.0 or deliveries < 1:
+        return False
+    gap_s = truck_seconds(gap_m, depart_s, speed)
+    drone_s = drone_m / params.drone_mps + deliveries * params.drone_delivery_s
+    return drone_s <= gap_s + params.extra_dwell_s
+
+
 def open_contract_value(
     detour_m: float,
     gap_m: float,
@@ -66,11 +82,7 @@ def open_contract_value(
     卡车时间用分时行程。无人机时间用直线距离除以巡航速度，再加一次配送。
     慢时段把同一段路的卡车时间拉长，省下的工时更多，会合也更容易成立。
     """
-    if detour_m <= 1.0 or gap_m <= 1.0 or drone_m < 0.0:
-        return None
-    gap_s = truck_seconds(gap_m, depart_s, speed)
-    drone_s = drone_m / params.drone_mps + params.drone_delivery_s
-    if drone_s > gap_s + params.extra_dwell_s:
+    if detour_m <= 1.0 or not igp_rendezvous_holds(gap_m, drone_m, depart_s, speed, params, 1):
         return None
     saved_s = truck_seconds(detour_m, depart_s, speed)
     km = detour_m / 1000.0
