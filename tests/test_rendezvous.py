@@ -27,19 +27,16 @@ def test_the_same_feasible_contract_saves_more_labor_while_the_truck_is_slow():
     assert early > late
 
 
-def test_paper_method_fuses_three_calendars_and_keeps_the_opener_shared():
-    host = make_world("C101-50", 60, load_params())
-    from td_synhgs.trical import TriCal, choose_fused
+def test_metropolis_accepts_improvement_and_rejects_a_cold_deterioration():
+    from td_synhgs.dpsa import DpsaFusion, accept_metropolis
 
-    assert host.params.offline_name == "TRICAL"
-    paper = TriCal(host, 1, method_name=host.params.offline_name)
-    plain = ComparisonSearch("ALNS-AW", 1)
-    hgs = RoadHGSSearch(host, 1)
-    assert paper.method == "TRICAL"
-    assert plain.shared_layer()["rendezvous"] is True
-    assert hgs.shared_layer()["rendezvous"] is True
-    assert paper.shared_layer()["rendezvous"] is True
-    incumbent = (False, 10.0, 0, 10.0)
-    assert choose_fused(incumbent, [("bind", (False, 12.0, 0, 12.0)), ("release", (False, 9.0, 0, 9.0))]) == "release"
-    assert choose_fused(incumbent, [("bind", (False, 11.0, 0, 11.0))]) is None
+    assert accept_metropolis(-1.0, 10.0, 0.99) is True
+    assert accept_metropolis(0.0, 10.0, 0.99) is True
+    assert accept_metropolis(50.0, 1e-9, 0.5) is False
+    host = make_world("C101-50", 60, load_params())
+    assert host.params.offline_name == "DPSA"
+    paper = DpsaFusion(host, 1, method_name=host.params.offline_name)
+    assert paper.method == "DPSA"
+    moved = __import__("td_synhgs.dpsa", fromlist=["relocate"]).relocate((1, 2, 3, 4), 2, 0)
+    assert moved[0] == 2 and set(moved) == {1, 2, 3, 4}
     assert td_synhgs is not None

@@ -45,7 +45,7 @@ def test_memory_is_per_customer_and_does_not_pick_a_flat_plan():
 
 def test_arc_residual_is_not_the_paper_method():
     host = make_world("C101-50", 60, load_params())
-    assert host.params.offline_name == "TRICAL"
+    assert host.params.offline_name == "DPSA"
     earlier = ArcResidualSearch(host, 1)
     assert earlier.method == "TD-ARF"
     assert not isinstance(earlier, RoadHGSSearch)
