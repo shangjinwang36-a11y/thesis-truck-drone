@@ -110,7 +110,7 @@ def _road(table, left: int, right: int) -> float:
     return table.get(left, {}).get(right, float("inf"))
 
 
-def apply_rendezvous(plan, result, world, speed, deadline, rng):
+def apply_rendezvous(plan, result, world, speed, deadline, rng, skip=()):
     """共用的分时会合开约。返回新计划，或没有正价值契约时返回 None。
 
     这是一个算子，不是算法。TD-SynHGS、ALNS-AW、Fan-Q 和本文方法都可以调用。
@@ -144,6 +144,8 @@ def apply_rendezvous(plan, result, world, speed, deadline, rng):
             if rec >= len(stops) or not stops[rec].ground:
                 continue
             recovery = stops[rec].customer_id
+            if ("bind", stop.customer_id, recovery) in skip:
+                continue
             gap = _road(meters, prev, recovery)
             drone = _straight(world, prev, stop.customer_id) + _straight(world, stop.customer_id, recovery)
             value = open_contract_value(detour, gap, drone, when, speed, world.params, mass)
@@ -154,7 +156,10 @@ def apply_rendezvous(plan, result, world, speed, deadline, rng):
     if chosen is None:
         return None
     _value, truck, index, rec = chosen
-    return _peel_at(plan, truck, index, world, speed, deadline, recovery_index=rec, rng=rng)
+    drafted = _peel_at(plan, truck, index, world, speed, deadline, recovery_index=rec, rng=rng)
+    if drafted is None:
+        return None
+    return drafted, ("bind", truck.stops[index].customer_id, truck.stops[rec].customer_id)
 
 
 def _departures(result) -> dict:

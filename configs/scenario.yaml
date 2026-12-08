@@ -94,8 +94,8 @@ online:
   beam_k: 8
 
 offline:
-  # 本文离线方法是 ARG-GA（同车弧上遗传算法）。种群与 TD-SynHGS 相同，仍是下面的 μ、λ。
-  name: ARG-GA
+  # 本文离线方法是 TRICAL（三历融合）。下面的 μ、λ 只给对照 TD-SynHGS。
+  name: TRICAL
   time_limit_s:
     customers_50: 180
     customers_100: 600

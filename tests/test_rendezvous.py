@@ -27,20 +27,19 @@ def test_the_same_feasible_contract_saves_more_labor_while_the_truck_is_slow():
     assert early > late
 
 
-def test_rendezvous_stays_shared_while_the_paper_method_is_the_arc_gene():
+def test_paper_method_fuses_three_calendars_and_keeps_the_opener_shared():
     host = make_world("C101-50", 60, load_params())
-    from td_synhgs.arc_gene import ArcGene, ArcGeneGA, keep_legal
+    from td_synhgs.trical import TriCal, choose_fused
 
-    assert host.params.offline_name == "ARG-GA"
-    paper = ArcGeneGA(host, 1, method_name=host.params.offline_name)
+    assert host.params.offline_name == "TRICAL"
+    paper = TriCal(host, 1, method_name=host.params.offline_name)
     plain = ComparisonSearch("ALNS-AW", 1)
     hgs = RoadHGSSearch(host, 1)
-    assert paper.method == "ARG-GA"
-    assert paper.mu == 6 and paper.lam == 8
+    assert paper.method == "TRICAL"
     assert plain.shared_layer()["rendezvous"] is True
     assert hgs.shared_layer()["rendezvous"] is True
-    customers = list(host.customers)
-    routes = (tuple(customers[:8]), tuple(customers[8:16]))
-    split = ArcGene((customers[7],), customers[6], customers[10], 0.5, 0)
-    assert keep_legal((split,), routes, host, SpeedModel(host.params), {0: {0: 0.0}}) == ()
+    assert paper.shared_layer()["rendezvous"] is True
+    incumbent = (False, 10.0, 0, 10.0)
+    assert choose_fused(incumbent, [("bind", (False, 12.0, 0, 12.0)), ("release", (False, 9.0, 0, 9.0))]) == "release"
+    assert choose_fused(incumbent, [("bind", (False, 11.0, 0, 11.0))]) is None
     assert td_synhgs is not None

@@ -54,7 +54,7 @@ def test_ledger_rewards_the_pulse_that_improved_and_can_force_couple():
 
 def test_coupled_pulse_is_not_the_paper_method():
     host = make_world("C101-50", 60, load_params())
-    assert host.params.offline_name == "ARG-GA"
+    assert host.params.offline_name == "TRICAL"
     leftover = CoupledPulseSearch(host, 3)
     assert leftover.method == "TD-CPS"
     assert not isinstance(leftover, RoadHGSSearch)

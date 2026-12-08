@@ -1,6 +1,6 @@
 """同起点离线融合重跑。标签 offline-fusion-20261208。
 
-本文方法是 ARG-GA。TD-SynHGS、Fan-Q、Q-original 是对照。
+本文方法是 TRICAL。TD-SynHGS、Fan-Q、Q-original 是对照。
 起点字节沿用 fairness-fixed-20261208 的 start.pkl。Q-original 只关闭航次保留。
 """
 import argparse
@@ -23,8 +23,8 @@ from td_synhgs.params import ROOT, load_params
 
 TAG = "offline-fusion-20261208"
 CASES = [("C101-50", 60, 180), ("RC101-100", 61, 600)]
-ARMS = ["ARG-GA", "TD-SynHGS", "Fan-Q", "Q-original"]
-PAPER = "ARG-GA"
+ARMS = ["TRICAL", "TD-SynHGS", "Fan-Q", "Q-original"]
+PAPER = "TRICAL"
 PREVIOUS = {
     ("C101-50", 60, 0): "780455ca9c46d382cc470ece711a82adc2e05b1f1fb695e461f01e2547860574",
     ("RC101-100", 61, 0): "35cf040fe1e02b280b480604f1a6d9ee2fac3ba7e57328b9f626960116c7defd",
@@ -94,7 +94,7 @@ def execute(case, day, base, rep, arm, start_hash, out):
         elif arm == "Fan-Q":
             if not state.keep_sorties or state.distance != "road" or not layer.get("retain"):
                 raise ValueError("Fan-Q shared layer is not fully on")
-        elif arm in ("ARG-GA", "AMA-LNS", "ALNS-AW", "TD-SynHGS", "TD-CPS"):
+        elif arm in ("TRICAL", "ARG-GA", "ALNS-AW", "TD-SynHGS", "TD-CPS"):
             if not layer.get("retain") or not layer.get("joint_rebuild") or not layer.get("road_insertion"):
                 raise ValueError(f"{arm} shared layer is not fully on: {layer}")
             if not layer.get("structural_restart"):
@@ -176,10 +176,11 @@ def main():
         tag=TAG, cases=CASES, arms=ARMS, starts=args.starts,
         start_sha256={f"{c}|{d}|{r}": h for (c, d, r), h in starts.items()},
         rule=("Same start bytes as fairness-fixed-20261208. Two wall tiers, cold replay. "
-              "Paper method is ARG-GA: genes are same-truck arc-launch contracts closed under the IGP "
-              "rendezvous test. Population mu=6 lambda=8 matches TD-SynHGS. "
-              "The rendezvous opening operator is shared with TD-SynHGS, ALNS-AW and Fan-Q. "
+              "Paper method is TRICAL. Each step reads the truck clock, the drone clock and the pad clock, "
+              "prepares bind, release and launch shift, and commits only the simulated winner. "
+              "The IGP opening used inside bind is shared with TD-SynHGS, ALNS-AW and Fan-Q. "
               "Q-original is Fan-Q with flight retention off. Fan-Q keeps its Q-table. "
+              "TD-SynHGS keeps mu=6 lambda=8. "
               "One start is not a five-start median. "
               "The desktop plateau network is not in git; costs are on the recovered engine."),
     )

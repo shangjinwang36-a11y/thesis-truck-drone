@@ -55,9 +55,10 @@ class ComparisonSearch:
         if not self.use_rendezvous or candidate is None or not candidate.result.feasible:
             return candidate, order
         from .rendezvous import apply_rendezvous
-        trial = apply_rendezvous(candidate.plan, candidate.result, world, speed, deadline, self.rng)
-        if trial is None:
+        found = apply_rendezvous(candidate.plan, candidate.result, world, speed, deadline, self.rng)
+        if found is None:
             return candidate, order
+        trial, _key = found
         repaired = _evaluate(trial, world, speed, self.method, deadline)
         if not repaired.result.feasible or not _rank_key(repaired) < _rank_key(candidate):
             return candidate, order

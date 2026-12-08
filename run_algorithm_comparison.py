@@ -14,7 +14,7 @@ from run_inshift_experiment import make_world
 from td_synhgs.construct import aerial_count, build_plan
 from td_synhgs.fan_search import ComparisonSearch
 from td_synhgs.formal import atomic_write, json_bytes
-from td_synhgs.arc_gene import ArcGeneGA
+from td_synhgs.trical import TriCal
 from td_synhgs.coupled_pulse import CoupledPulseSearch
 from td_synhgs.hgs import HGSSearch
 from td_synhgs.road_hgs import RoadHGSSearch
@@ -40,7 +40,7 @@ def protocol(phase,workers):
            ROOT/"run_inshift_experiment.py",ROOT/"audit_frozen_shifts.py",ROOT/"certify_comparison.py"]
     return dict(phase=phase,workers=workers,cases=cases,
                 days=list(HELD if hold else (0,1)),starts=2 if phase=="screen" else 5,
-                arms=["ARG-GA","TD-SynHGS",*BENCHMARKS] if hold else ["ARG-GA",*HGS,*BENCHMARKS],
+                arms=["TRICAL","TD-SynHGS",*BENCHMARKS] if hold else ["TRICAL",*HGS,*BENCHMARKS],
                 base_seconds={c:(180 if c.endswith("-50") else 600)/(4 if phase=="screen" else 1) for c in cases},
                 tiers=[1,2],files={str(p.relative_to(ROOT)):digest(p.read_bytes()) for p in paths},
                 planned_holdout_seeds=list(HELD),primary="median raw whole-shift cost over paired starts",
@@ -49,7 +49,7 @@ def protocol(phase,workers):
                 advantage="Per case at 2T: at least 9/10 cheaper paired day medians and positive mean paired percentage saving against each claimed rival.",
                 physical="one nominal speed model, simulator and cold independent ledger for every arm; shared road-meter insertion and relatedness on that network for every arm",
                 wall_time="All arms return unused local time to native search under the original absolute deadline. The 8% reserve is an upper bound. SA has no permutation-refinement reserve.",
-                adaptation="Paper method is ARG-GA. The chromosome is a same-truck arc contract: continuous launch mileage on one truck arc, recovery at a later stop of that same truck, bundle mass at most 4 kg. Crossover and mutation emit a gene only when drone flight time fits the truck IGP travel time; failed genes are not created and then repaired. Population is mu=6 lambda=8, the same size as TD-SynHGS. The rendezvous opening operator remains shared and is also called by TD-SynHGS, ALNS-AW and Fan-Q. Fan-Q keeps its Q-table. Q-original only turns sortie retention off.",
+                adaptation="Paper method is TRICAL. Each step reads the truck clock, the drone sortie clock and the single-pad clock, prepares a bind, a release and a launch-mileage shift, and commits only the simulated winner. It is not a genetic algorithm and not ALNS. The IGP rendezvous opening used by bind is shared with TD-SynHGS, ALNS-AW and Fan-Q. Fan-Q keeps its Q-table. Q-original only turns sortie retention off. TD-SynHGS keeps mu=6 lambda=8.",
                 uncertainty="seed-level paired relative savings; percentile paired bootstrap on ten held-out seeds only")
 
 
@@ -98,8 +98,8 @@ def run_job(job,arm,base,start_hash,tiers=(1,2),extendible=True):
         clear_route_cache()
         begin=perf_counter()
         if solver is None:
-            if arm == "ARG-GA":
-                solver=ArcGeneGA(w,seed,start=p)
+            if arm == "TRICAL":
+                solver=TriCal(w,seed,start=p)
             elif arm == "TD-CPS":
                 solver=CoupledPulseSearch(w,seed,start=p)
             elif arm in ("TD-SynHGS","HGS-fragment-only","HGS-no-splice","HGS-no-window-rebuild","HGS-no-launch-refinement","HGS-no-regret","HGS-no-seed-order","HGS-no-pair-education","HGS-unranked-pairs","HGS-no-shift-split","HGS-no-ground-education","HGS-no-immigration","HGS-no-route-merge","HGS-no-ground-air-exchange","HGS-pair-only"):

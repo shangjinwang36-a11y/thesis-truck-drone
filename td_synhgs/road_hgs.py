@@ -135,9 +135,10 @@ class RoadHGSSearch:
         if not self.use_rendezvous or ind is None or not ind.result.feasible:
             return ind
         from .rendezvous import apply_rendezvous
-        trial = apply_rendezvous(ind.plan, ind.result, world, speed, deadline, self.rng)
-        if trial is None:
+        found = apply_rendezvous(ind.plan, ind.result, world, speed, deadline, self.rng)
+        if found is None:
             return ind
+        trial, _key = found
         repaired = _evaluate(trial, world, speed, self.method, deadline)
         if repaired.result.feasible and _rank_key(repaired) < _rank_key(ind):
             return repaired
